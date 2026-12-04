@@ -1,0 +1,7 @@
+preflight transcript: /tmp/aav-preflight/preflight-20261204T144041Z.log
+1/7 region uk-london-1 and compartment verified
+2/7 shape VM.Standard.A1.Flex available in IjxV:UK-LONDON-1-AD-1
+   free A1 cores: 245, free A1 memory (GB): 1636
+3/7 Always Free A1 quota sufficient
+4/7 image: Canonical-Ubuntu-24.04-Minimal-aarch64-2026.11.05-0
+STOP: block + boot volumes already use 200 GB; Always Free allows 200 GB total and this plan needs 50 GB
