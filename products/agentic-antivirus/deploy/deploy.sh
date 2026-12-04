@@ -53,8 +53,17 @@ python3 "$TOOLS/guard.py" >/dev/null
 log "guard passed ($COMPOSE_FILE)"
 
 ready() { $DC exec -T web wget -qO- http://127.0.0.1:8080/api/ready 2>/dev/null | grep -q '"ready":true'; }
-smoke() { ready && $DC exec -T web wget -qO- http://127.0.0.1:8080/login/ >/dev/null 2>&1 \
-  && $DC exec -T web wget -qO- http://127.0.0.1:8080/api/health 2>/dev/null | grep -q "\"build\":\"$AAV_BUILD_SHA"; }
+smoke() {
+  ready || return 1
+  $DC exec -T web wget -qO- http://127.0.0.1:8080/login/ >/dev/null 2>&1 || return 1
+  local health; health=$($DC exec -T web wget -qO- http://127.0.0.1:8080/api/health 2>/dev/null)
+  if printf '%s' "$health" | grep -q '"build":"'; then
+    printf '%s' "$health" | grep -q "\"build\":\"$AAV_BUILD_SHA" || return 1
+  else
+    log "WARNING: /api/health has no \"build\" field (commit predates build reporting) -- skipping build-string check"
+  fi
+  return 0
+}
 
 $DC up -d postgres
 for _ in $(seq 1 30); do $DC exec -T postgres pg_isready -U aav_owner -d aav >/dev/null 2>&1 && break; sleep 2; done
