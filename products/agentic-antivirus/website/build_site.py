@@ -60,7 +60,7 @@ def product_body(m):
 <header><img src="{BASE}icon.svg" alt="" width="40" height="40"><strong>Agentic Antivirus</strong></header>
 <h1>Antivirus and threat response with a person in charge of every decision</h1>
 <p class="lede">Agentic Antivirus scans and quarantines malware on your computers, watches for ransomware and stolen-credential behaviour, and uses an AI assistant to explain incidents with evidence. Anything that changes a device, an account or your traffic waits for an approval from your team.</p>
-<p class="status"><strong>Early access.</strong> Version {html.escape(m["version"])} is in testing and not yet available to install. Downloads will appear here once signed builds have passed release checks. To join early access, email <a href="mailto:support@softwareequality.com?subject=Agentic%20Antivirus%20early%20access">support@softwareequality.com</a>.</p>
+<p class="status"><strong>Early access.</strong> Version {html.escape(m["version"])} is in testing and not yet available to install. Downloads will appear here once signed builds have passed release checks. To join early access, email <a href="mailto:admin@softwareequality.com?subject=Agentic%20Antivirus%20early%20access">admin@softwareequality.com</a>.</p>
 
 <h2>What it does</h2>
 <div class="grid">
@@ -84,7 +84,7 @@ def product_body(m):
 <h2>System requirements (planned)</h2>
 <p>Windows 10 and 11, macOS 13 or later, and Linux with kernel 5.1 or later. Each platform opens to customers as it passes release testing. The management console runs in current Chrome, Edge, Firefox and Safari, and as an installable app.</p>
 
-<footer><p><a href="{BASE}privacy.html">Privacy</a>&nbsp;&nbsp; <a href="mailto:support@softwareequality.com">Support</a></p><p>Licence: proprietary, © Equality Software Ltd, registered in England, Co. No. 15006381.</p></footer>
+<footer><p><a href="{BASE}privacy.html">Privacy</a>&nbsp;&nbsp; <a href="mailto:admin@softwareequality.com">Support</a></p><p>Licence: proprietary, © Equality Software Ltd, registered in England, Co. No. 15006381.</p></footer>
 </main>"""
 
 
