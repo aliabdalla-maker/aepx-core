@@ -1,0 +1,40 @@
+{
+ "rehearsal": "restore",
+ "at": "20261204T140613Z",
+ "backup": "aav-20261204T133927Z.dump.enc",
+ "backup_bytes": 185088,
+ "restore_seconds": 5,
+ "tables": [
+  {
+   "table": "tenants",
+   "restored": "1",
+   "live_now": "1"
+  },
+  {
+   "table": "users",
+   "restored": "1",
+   "live_now": "1"
+  },
+  {
+   "table": "devices",
+   "restored": "2",
+   "live_now": "2"
+  },
+  {
+   "table": "incidents",
+   "restored": "1",
+   "live_now": "1"
+  },
+  {
+   "table": "audit_log",
+   "restored": "15",
+   "live_now": "15"
+  },
+  {
+   "table": "update_bundles",
+   "restored": "1",
+   "live_now": "1"
+  }
+ ],
+ "passed": true
+}
