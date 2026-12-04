@@ -31,7 +31,7 @@ PROBES="$KIT/probes"
 leg() {  # leg SHA -> deploy SHA with the current tooling, print seconds taken
   local sha=$1 t0; t0=$(date +%s)
   git -C "$REPO" checkout -q "$sha"
-  AAV_DEPLOY_DIR="$REPO/products/agentic-antivirus/deploy" AAV_SKIP_STAGING=1 "$KIT/deploy.sh" "$sha" "$TARGET" >&2
+  AAV_DEPLOY_DIR="$REPO/products/agentic-antivirus/deploy" AAV_SKIP_STAGING=1 "$KIT/deploy.sh" "$sha" "$TARGET" >&2 || true  # tolerate a leg's deploy.sh legitimately failing/rolling back under set -e so the JSON verdict below still gets written
   echo $(( $(date +%s) - t0 ))
 }
 health_build() { (cd "$HERE" && docker compose exec -T web wget -qO- http://127.0.0.1:8080/api/health 2>/dev/null) \
