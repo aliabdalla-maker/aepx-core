@@ -15,6 +15,7 @@ command -v oci >/dev/null || fail "OCI CLI not available"
 [ -n "${AAV_COMPARTMENT_OCID:-}" ] || fail "AAV_COMPARTMENT_OCID not set (register PRJ-31)"
 TENANCY=$(oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data."compartment-id"' --raw-output 2>/dev/null) \
   || fail "cannot read the compartment: authenticate and check the OCID"
+TENANCY=${TENANCY:-$AAV_COMPARTMENT_OCID}  # the compartment given may already be the tenancy/root (no sub-compartments)
 [ "$(oci iam region-subscription list --query "data[?\"region-name\"=='$REGION'] | length(@)" --raw-output)" = "1" ] \
   || fail "tenancy is not subscribed to $REGION"
 echo "1/7 region $REGION and compartment verified"
