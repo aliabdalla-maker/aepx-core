@@ -34,7 +34,7 @@ leg() {  # leg SHA -> deploy SHA with the current tooling, print seconds taken
   AAV_DEPLOY_DIR="$REPO/products/agentic-antivirus/deploy" AAV_SKIP_STAGING=1 "$KIT/deploy.sh" "$sha" "$TARGET" >&2 || true  # tolerate a leg's deploy.sh legitimately failing/rolling back under set -e so the JSON verdict below still gets written
   echo $(( $(date +%s) - t0 ))
 }
-health_build() { (cd "$HERE" && docker compose exec -T web wget -qO- http://127.0.0.1:8080/api/health 2>/dev/null) \
+health_build() { (cd "$HERE" && docker compose exec -T web wget -qO- http://127.0.0.1:8080/api/health 2>/dev/null || true) \
   | python3 -c 'import json,sys
 try: print(json.load(sys.stdin).get("build",""))
 except Exception: print("")'; }
