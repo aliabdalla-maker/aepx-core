@@ -40,6 +40,12 @@ docker inspect "$PROXY" >/dev/null || { echo "proxy container $PROXY not found" 
 AAV_PROXY_NETWORK=$(docker inspect "$PROXY" -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | awk '{print $1}')
 export AAV_PROXY_NETWORK
 echo "proxy $PROXY on network $AAV_PROXY_NETWORK"
+# Persist it in aav.env too, so later CI-driven deploy.sh runs (which only source aav.env, they never
+# recompute this) still have it. Idempotent: replaces any previous line instead of duplicating it.
+if [ -f /etc/aav/aav.env ]; then
+  sed -i '/^AAV_PROXY_NETWORK=/d' /etc/aav/aav.env
+  echo "AAV_PROXY_NETWORK=$AAV_PROXY_NETWORK" >> /etc/aav/aav.env
+fi
 
 say "4/6 back up, migrate, build and start (memory capped at about 1.1 GB, plus the optional local model)"
 python3 guard.py >/dev/null 2>&1 || echo "note: guard.py needs docker compose; continuing with explicit caps from compose.cohost.yml"
