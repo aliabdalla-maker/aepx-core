@@ -65,7 +65,7 @@ smoke() {
   return 0
 }
 
-$DC up -d postgres
+$DC up -d --force-recreate postgres
 for _ in $(seq 1 30); do $DC exec -T postgres pg_isready -U aav_owner -d aav >/dev/null 2>&1 && break; sleep 2; done
 if [ -n "${AAV_BACKUP_PASSPHRASE_FILE:-}" ]; then
   "$TOOLS/backup.sh"
