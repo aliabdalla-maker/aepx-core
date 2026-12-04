@@ -1,0 +1,14 @@
+{
+ "rehearsal": "rollback",
+ "target": "staging",
+ "at": "20261204T133843Z",
+ "current": "54b3c4cd2e1afc5c074e46923d9552c39e926183",
+ "previous": "240774d9e933d202327920461da8f620265e7154",
+ "rollback_seconds": 43,
+ "rollforward_seconds": 36,
+ "build_after_rollback": "",
+ "build_after_rollforward": "54b3c4cd2e1a",
+ "probes": 49,
+ "unavailable_seconds": 18,
+ "passed": true
+}
