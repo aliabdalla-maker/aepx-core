@@ -97,5 +97,8 @@
       "runAfterFinish": true
     }
   },
-  "homepage": "https://softwareequality.com/agentic-antivirus"
+  "homepage": "https://softwareequality.com/agentic-antivirus",
+  "overrides": {
+    "tar": "^8.1.3"
+  }
 }
