@@ -322,6 +322,16 @@ def _rules_assistant_action(question: str) -> dict | None:
         targets = [m.group(1)] if m.group(1) else []
         return {"action_type": "quarantine_file", "targets": targets, "params": {},
                 "reason": "assistant chat request"}
+    m = _RELEASE_ISOLATION_RE.search(question)
+    if m:
+        # Checked BEFORE _ISOLATE_RE deliberately: _ISOLATE_RE's bare \bisolate matches inside
+        # "un-isolate" too (a hyphen is a non-word character, so \b falls right between "-" and "i"),
+        # so "un-isolate the device on X" would otherwise be mis-parsed as a request to ISOLATE the
+        # device -- the opposite of what was asked, for a chat phrase whose whole job is reversing an
+        # isolation. Checking the release/un-isolate phrasing first means it always wins that overlap.
+        targets = [m.group(1)] if m.group(1) else []
+        return {"action_type": "release_isolation", "targets": targets, "params": {},
+                "reason": "assistant chat request"}
     m = _ISOLATE_RE.search(question)
     if m:
         targets = [m.group(1)] if m.group(1) else []
@@ -334,11 +344,6 @@ def _rules_assistant_action(question: str) -> dict | None:
         # of a sane, reviewable request.
         minutes = max(1, minutes)
         return {"action_type": "isolate_device", "targets": targets, "params": {"expires_minutes": minutes},
-                "reason": "assistant chat request"}
-    m = _RELEASE_ISOLATION_RE.search(question)
-    if m:
-        targets = [m.group(1)] if m.group(1) else []
-        return {"action_type": "release_isolation", "targets": targets, "params": {},
                 "reason": "assistant chat request"}
     m = _TERMINATE_RE.search(question)
     if m:
