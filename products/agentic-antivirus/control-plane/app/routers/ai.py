@@ -9,11 +9,14 @@ so scanning, detection, alerting and manual response never depend on a model.
   assistant     question -> answer from tenant posture, open incidents, gaps and help, and -- for a
                 caller who holds actions.propose -- a single governed-catalogue action when the question
                 asks for one. The assistant proposes through the exact same decide()/propose() pipeline
-                as every other caller: an "auto" tier action (e.g. run_scan) executes immediately, an
-                "approval" or "admin_reason" tier action (isolate_device, suspend_account, ...) only ever
-                files a pending request that still needs a human approval click. The assistant can never
-                invent an action outside CATALOGUE, never acts beyond the asking user's own roles, and
-                never bypasses governance.evaluate(). See PLAYBOOKS["assistant"] for the exact contract.
+                as every other caller: an "auto" tier action (e.g. run_scan) executes immediately;
+                quarantine_file resolves its path/sha256 only from the device's own recorded detection
+                (never from chat text or model output) and auto-executes only when decide() itself
+                confirms a published malware signature match; an "approval" or "admin_reason" tier
+                action (isolate_device, suspend_account, ...) only ever files a pending request that
+                still needs a human approval click. The assistant can never invent an action outside
+                CATALOGUE, never acts beyond the asking user's own roles, and never bypasses
+                governance.evaluate(). See PLAYBOOKS["assistant"] for the exact contract.
   translator    UI catalogue keys -> machine translations, labelled until reviewed      (platform admin)
 
 Kill switch: settings llm_providers.enabled = false for a tenant turns every model call off (rules only).
@@ -45,14 +48,17 @@ PLAYBOOKS = {
                "tools": [], "budget_tokens": 900, "may_write": False},
     "remediation": {"version": "1.0.0", "actor": "ai:remediation", "sources": ["incident timeline (sanitised)",
                     "action catalogue"], "tools": ["actions.propose"], "budget_tokens": 1200, "may_write": "proposals only"},
-    "assistant": {"version": "1.2.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
+    "assistant": {"version": "1.3.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
                   "open security gaps", "help topics", "files, folders, images and camera captures the user attaches "
                   "(scanned first, never stored)"], "tools": ["detection engine scan", "actions.propose (same governed "
                   "catalogue as every other caller; requires the asking user to hold actions.propose)"],
                   "budget_tokens": 900,
-                  "may_write": "an 'auto' tier catalogue action (run_scan, collect_metadata) executes immediately "
-                  "for a caller with actions.propose; every other action type only ever files a pending proposal "
-                  "that still needs a human approval click -- nothing destructive ever auto-executes from chat"},
+                  "may_write": "run_scan/collect_metadata (S0 'auto') execute immediately for a caller with "
+                  "actions.propose; quarantine_file resolves path/sha256 only from the device's own recorded "
+                  "detection (never from chat text or model output) and only auto-executes when decide() confirms "
+                  "a published malware signature match, else it files an ordinary pending approval; every other "
+                  "action type only ever files a pending proposal that still needs a human approval click -- "
+                  "nothing destructive ever auto-executes from chat on say-so alone"},
     "translator": {"version": "1.0.0", "actor": "ai:translator", "sources": ["shared/i18n/en.json"], "tools": [],
                    "budget_tokens": 4000, "may_write": "aav.translations (labelled machine:llm)"},
 }
@@ -231,7 +237,12 @@ def _resolve_device_refs(cur, refs: list[str]) -> tuple[list[str], list[str]]:
     return ids, unresolved
 
 
-ASSISTANT_ACTION_TYPES = ("run_scan", "collect_metadata")   # S0 "auto": the only actions chat can request today
+# S0 "auto" (run_scan, collect_metadata) plus quarantine_file, which is catalogued as
+# "auto_if_known_malware": decide() itself (not the assistant, not the model) only lets it auto-execute
+# when the tenant has opted into auto_quarantine_known AND the file's sha256 matches a published
+# detection signature; otherwise it degrades to an ordinary pending approval, exactly like any other
+# approval-tier proposal. Nothing more destructive than that ever comes out of chat.
+ASSISTANT_ACTION_TYPES = ("run_scan", "collect_metadata", "quarantine_file")
 _SCAN_WORDS = {"quick": "quick", "fast": "quick", "full": "full", "deep": "full", "complete": "full",
               "targeted": "targeted", "custom": "targeted"}
 _SCAN_RE = re.compile(
@@ -239,19 +250,45 @@ _SCAN_RE = re.compile(
     # only an explicit imperative, directly followed by the scan phrase with no unrelated words between.
     r"\b(?:please\s+)?(?:run|start|kick off|trigger)\s+(?:a\s+)?(quick|fast|full|deep|complete|targeted|custom)?"
     r"\s*scan\b(?:\s+(?:on|for|of)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
+_QUARANTINE_RE = re.compile(
+    # Same discipline as _SCAN_RE: an explicit imperative immediately followed by the phrase, so
+    # "what does quarantine mean?" or "how do I quarantine a file?" still just answers the question.
+    r"\b(?:please\s+)?(?:quarantine|isolate and quarantine)\s+(?:the\s+|that\s+|this\s+)?file\b"
+    r"(?:\s+(?:on|for|from)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
 
 
 def _rules_assistant_action(question: str) -> dict | None:
-    """Deterministic fallback so "run a scan" works even with the LLM disabled or off. Only ever
-    proposes run_scan (S0, auto tier): the one action a plain-language chat command can trigger
-    without a model in the loop."""
+    """Deterministic fallback so "run a scan" / "quarantine the file on ..." work even with the LLM
+    disabled or off. Only ever proposes run_scan or quarantine_file: the small set a plain-language
+    chat command can trigger without a model in the loop."""
     m = _SCAN_RE.search(question)
-    if not m:
-        return None
-    scan_type = _SCAN_WORDS.get((m.group(1) or "").lower(), "quick")
-    targets = [m.group(2)] if m.group(2) else []
-    return {"action_type": "run_scan", "targets": targets, "params": {"scan_type": scan_type},
-            "reason": "assistant chat request"}
+    if m:
+        scan_type = _SCAN_WORDS.get((m.group(1) or "").lower(), "quick")
+        targets = [m.group(2)] if m.group(2) else []
+        return {"action_type": "run_scan", "targets": targets, "params": {"scan_type": scan_type},
+                "reason": "assistant chat request"}
+    m = _QUARANTINE_RE.search(question)
+    if m:
+        targets = [m.group(1)] if m.group(1) else []
+        return {"action_type": "quarantine_file", "targets": targets, "params": {},
+                "reason": "assistant chat request"}
+    return None
+
+
+def _resolve_quarantine_candidate(cur, device_id: str) -> dict | None:
+    """The one and only source of path/sha256 for a chat-triggered quarantine: the device's own most
+    recent recorded detection that has not already been quarantined. Chat text and model output are
+    NEVER trusted for these fields -- a made-up sha256 either matches a real published malware
+    signature (in which case quarantining it is correct) or it does not, in which case decide() simply
+    falls back to an ordinary approval request; either way nothing is quarantined on say-so alone."""
+    cur.execute(
+        "SELECT data->>'path' AS path, data->>'sha256' AS sha256 FROM aav.events "
+        "WHERE device_id = %s AND kind = 'detection' AND data ? 'sha256' AND data ? 'path' "
+        "AND NOT EXISTS (SELECT 1 FROM aav.quarantine_items qi WHERE qi.device_id = aav.events.device_id "
+        "AND qi.sha256 = aav.events.data->>'sha256' AND qi.status NOT IN ('restored', 'deleted')) "
+        "ORDER BY occurred_at DESC LIMIT 1", (device_id,))
+    row = cur.fetchone()
+    return {"path": row["path"], "sha256": row["sha256"]} if row else None
 
 
 def _try_assistant_action(cur, p: Principal, action: dict | None) -> dict | None:
@@ -276,6 +313,17 @@ def _try_assistant_action(cur, p: Principal, action: dict | None) -> dict | None
         return {"attempted": action_type, "status": "not_found",
                 "message": f"no single active device matches: {', '.join(unresolved)}"}
     params = action.get("params") if isinstance(action.get("params"), dict) else {}
+    if action_type == "quarantine_file":
+        # One file on one device at a time; path/sha256 always come from the device's own recorded
+        # detection, never from params a model or chat text supplied (see _resolve_quarantine_candidate).
+        if len(ids) != 1:
+            return {"attempted": action_type, "status": "needs_target",
+                    "message": "quarantine works on one device at a time."}
+        candidate = _resolve_quarantine_candidate(cur, ids[0])
+        if not candidate:
+            return {"attempted": action_type, "status": "not_found",
+                    "message": "no unquarantined detection found on that device."}
+        params = candidate
     try:
         r = propose(cur, tenant_id=p.tenant_id, body=ProposeIn(
             action_type=action_type, targets=ids, params=params,
@@ -444,8 +492,10 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
                        "\"citations\": [id], \"action\": null | {\"action_type\": str, \"targets\": [str], "
                        "\"params\": {}, \"reason\": str}} citing incident or gap ids you used. \"action_type\" "
                        "must be a key of data.actions_you_may_request or null; \"targets\" are device hostnames "
-                       "or ids from data; never invent one. Only set \"action\" when the question is clearly "
-                       "asking you to do something now, not merely asking how to do it or about past activity.",
+                       "or ids from data; never invent one. For quarantine_file leave \"params\" empty -- the "
+                       "file to quarantine is always resolved from the device's own recorded detection, never "
+                       "from this answer. Only set \"action\" when the question is clearly asking you to do "
+                       "something now, not merely asking how to do it or about past activity.",
                        context, tenant_id=p.tenant_id, language=_lang(body.language),
                        max_tokens=PLAYBOOKS["assistant"]["budget_tokens"]) if enabled else None
     data = res.json() if res else None

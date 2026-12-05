@@ -297,3 +297,65 @@ def test_assistant_reports_unknown_device_instead_of_guessing(incident):
     out = admin.post("/v1/assistant/ask", json={"question": "run a quick scan on totally-unknown-host-xyz"}).json()
     assert out["action"]["status"] == "not_found"
     assert "totally-unknown-host-xyz" in out["action"]["message"]
+
+
+# quarantine_file is catalogued "auto_if_known_malware": decide() itself (not chat, not a model) is the
+# only thing that can let it auto-execute, and only when the tenant has opted into auto_quarantine_known
+# AND the sha256 matches a published signature. The assistant's only job is resolving WHICH file from the
+# device's own recorded detection -- never from chat text -- then filing the exact same proposal any other
+# caller would file.
+
+def test_assistant_quarantine_resolves_file_from_the_devices_own_detection(incident):
+    admin, analyst, dev, iid = incident   # the incident fixture already recorded one detection on ai-ws-1
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "quarantine_file"
+    # no auto_quarantine_known policy and no published signature for this hash in the test tenant,
+    # so this safely degrades to an ordinary pending approval -- never auto-executes on say-so alone.
+    assert out["action"]["status"] == "proposed"
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "quarantine_file"]
+    assert match and match[0]["params"]["sha256"] == "ab" * 32 and match[0]["params"]["path"].endswith("x.exe")
+
+
+def test_assistant_quarantine_ignores_a_model_supplied_path_and_hash(incident):
+    """Even if a model's JSON reply tries to hand the assistant an invented path/sha256, those are
+    discarded entirely -- the real detection on the device is used instead."""
+    admin, analyst, dev, iid = incident
+
+    def handler(request):
+        reply = {"answer": "quarantining now", "citations": [],
+                 "action": {"action_type": "quarantine_file", "targets": [dev["device_id"]],
+                            "params": {"path": "C:/not/real.exe", "sha256": "ff" * 32}, "reason": "chat request"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key", cap=10.0, tenant_cap=5.0)   # default platform cap is 0: must raise it to spend
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
+        out = admin.post("/v1/assistant/ask", json={"question": "quarantine this file now"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"]["attempted"] == "quarantine_file"
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "quarantine_file"][0]
+    assert match["params"]["sha256"] == "ab" * 32   # the device's real detection, not the model's invention
+    assert match["params"]["path"] != "C:/not/real.exe"
+
+
+
+def test_assistant_quarantine_reports_no_detection_instead_of_guessing(incident, enrol):
+    admin, analyst, dev, iid = incident
+    enrol(admin, "ai-ws-clean")   # a device with no recorded detections at all
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "quarantine the file on ai-ws-clean"}).json()
+    assert out["action"]["status"] == "not_found"
+
+
+def test_assistant_quarantine_needs_exactly_one_device(incident):
+    admin = incident[0]
+    llm.configure(api_key="", ollama_url="")
+    # the rules fallback only ever extracts zero or one device ref from plain text, so this exercises
+    # the same "needs_target" guard the handler falls back to for a multi-device request.
+    out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file"}).json()
+    assert out["action"]["status"] == "needs_target"
