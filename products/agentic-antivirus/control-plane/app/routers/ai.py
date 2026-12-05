@@ -6,7 +6,14 @@ so scanning, detection, alerting and manual response never depend on a model.
 
   triage        incident -> summary, suggested severity, evidence-backed key points       (read-only)
   remediation   incident -> ordered plan of catalogue actions, each filed as a *proposal* (approval gate)
-  assistant     question -> answer from tenant posture, open incidents, gaps and help    (read-only)
+  assistant     question -> answer from tenant posture, open incidents, gaps and help, and -- for a
+                caller who holds actions.propose -- a single governed-catalogue action when the question
+                asks for one. The assistant proposes through the exact same decide()/propose() pipeline
+                as every other caller: an "auto" tier action (e.g. run_scan) executes immediately, an
+                "approval" or "admin_reason" tier action (isolate_device, suspend_account, ...) only ever
+                files a pending request that still needs a human approval click. The assistant can never
+                invent an action outside CATALOGUE, never acts beyond the asking user's own roles, and
+                never bypasses governance.evaluate(). See PLAYBOOKS["assistant"] for the exact contract.
   translator    UI catalogue keys -> machine translations, labelled until reviewed      (platform admin)
 
 Kill switch: settings llm_providers.enabled = false for a tenant turns every model call off (rules only).
@@ -15,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from uuid import UUID
 
 import base64
@@ -23,7 +31,7 @@ import unicodedata
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from app import audit, db, i18n, llm
+from app import audit, db, i18n, llm, rbac
 from app.catalogue import CATALOGUE
 from app.deps import Principal, need
 from app.routers.actions import ProposeIn, propose
@@ -37,10 +45,14 @@ PLAYBOOKS = {
                "tools": [], "budget_tokens": 900, "may_write": False},
     "remediation": {"version": "1.0.0", "actor": "ai:remediation", "sources": ["incident timeline (sanitised)",
                     "action catalogue"], "tools": ["actions.propose"], "budget_tokens": 1200, "may_write": "proposals only"},
-    "assistant": {"version": "1.1.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
+    "assistant": {"version": "1.2.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
                   "open security gaps", "help topics", "files, folders, images and camera captures the user attaches "
-                  "(scanned first, never stored)"], "tools": ["detection engine scan"], "budget_tokens": 900,
-                  "may_write": False},
+                  "(scanned first, never stored)"], "tools": ["detection engine scan", "actions.propose (same governed "
+                  "catalogue as every other caller; requires the asking user to hold actions.propose)"],
+                  "budget_tokens": 900,
+                  "may_write": "an 'auto' tier catalogue action (run_scan, collect_metadata) executes immediately "
+                  "for a caller with actions.propose; every other action type only ever files a pending proposal "
+                  "that still needs a human approval click -- nothing destructive ever auto-executes from chat"},
     "translator": {"version": "1.0.0", "actor": "ai:translator", "sources": ["shared/i18n/en.json"], "tools": [],
                    "budget_tokens": 4000, "may_write": "aav.translations (labelled machine:llm)"},
 }
@@ -198,6 +210,94 @@ def _device_ids(cur, targets: list[str]) -> set[str]:
     return {r["id"] for r in cur.fetchall()}
 
 
+def _resolve_device_refs(cur, refs: list[str]) -> tuple[list[str], list[str]]:
+    """Each ref may already be a device id, or a hostname the user typed in chat. Returns
+    (resolved device ids, refs that could not be resolved to exactly one active device)."""
+    ids, unresolved = [], []
+    for ref in refs:
+        try:
+            UUID(ref)
+            ids.append(ref)
+            continue
+        except ValueError:
+            pass
+        cur.execute("SELECT id::text AS id FROM aav.devices WHERE retired_at IS NULL AND lower(hostname) = lower(%s)",
+                    (ref,))
+        rows = cur.fetchall()
+        if len(rows) == 1:
+            ids.append(rows[0]["id"])
+        else:
+            unresolved.append(ref)
+    return ids, unresolved
+
+
+ASSISTANT_ACTION_TYPES = ("run_scan", "collect_metadata")   # S0 "auto": the only actions chat can request today
+_SCAN_WORDS = {"quick": "quick", "fast": "quick", "full": "full", "deep": "full", "complete": "full",
+              "targeted": "targeted", "custom": "targeted"}
+_SCAN_RE = re.compile(
+    # Deliberately NOT triggered by a bare "do" (so "how do I scan?" asks for help, it doesn't run one) --
+    # only an explicit imperative, directly followed by the scan phrase with no unrelated words between.
+    r"\b(?:please\s+)?(?:run|start|kick off|trigger)\s+(?:a\s+)?(quick|fast|full|deep|complete|targeted|custom)?"
+    r"\s*scan\b(?:\s+(?:on|for|of)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
+
+
+def _rules_assistant_action(question: str) -> dict | None:
+    """Deterministic fallback so "run a scan" works even with the LLM disabled or off. Only ever
+    proposes run_scan (S0, auto tier): the one action a plain-language chat command can trigger
+    without a model in the loop."""
+    m = _SCAN_RE.search(question)
+    if not m:
+        return None
+    scan_type = _SCAN_WORDS.get((m.group(1) or "").lower(), "quick")
+    targets = [m.group(2)] if m.group(2) else []
+    return {"action_type": "run_scan", "targets": targets, "params": {"scan_type": scan_type},
+            "reason": "assistant chat request"}
+
+
+def _try_assistant_action(cur, p: Principal, action: dict | None) -> dict | None:
+    """Turn a candidate action (from the model or the rules fallback) into a real proposal through the
+    exact same propose() pipeline every other caller uses -- same CATALOGUE, same decide(), same
+    governance.evaluate(). Returns None when there is nothing to do or the caller lacks actions.propose;
+    HTTPException-style rejections from propose() are surfaced as a result dict, never raised, so a bad
+    suggestion from a model degrades to an explained no-op instead of a 4xx for the whole chat answer."""
+    if not action or not rbac.allowed(p.roles, "actions.propose"):
+        return None
+    action_type = action.get("action_type")
+    if action_type not in ASSISTANT_ACTION_TYPES or action_type not in CATALOGUE:
+        return None   # the assistant may only ever trigger the small, explicitly allow-listed S0 set
+    refs = [str(t) for t in (action.get("targets") or [])][:20]
+    if not refs:
+        # The action catalogue (unlike the dedicated /v1/scans endpoint) always needs an explicit
+        # target -- never guess a device, and never call propose() with an empty list (it requires one).
+        return {"attempted": action_type, "status": "needs_target",
+                "message": "which device? name it by hostname (e.g. \"scan ai-ws-1\")."}
+    ids, unresolved = _resolve_device_refs(cur, refs)
+    if unresolved:
+        return {"attempted": action_type, "status": "not_found",
+                "message": f"no single active device matches: {', '.join(unresolved)}"}
+    params = action.get("params") if isinstance(action.get("params"), dict) else {}
+    try:
+        r = propose(cur, tenant_id=p.tenant_id, body=ProposeIn(
+            action_type=action_type, targets=ids, params=params,
+            reason=str(action.get("reason") or "assistant chat request")[:500]),
+            proposed_by=p.actor, proposer_roles=p.roles, approver_id=p.user_id)
+    except HTTPException as exc:
+        return {"attempted": action_type, "status": "rejected", "message": exc.detail}
+    except ValueError as exc:
+        # Pydantic validation (or any other bad-shape input the model produced): same degrade-gracefully
+        # contract as the HTTPException branch above, never a raw 500 for the whole chat answer.
+        return {"attempted": action_type, "status": "rejected", "message": str(exc)[:500]}
+    result = {"attempted": action_type, "action_request_id": r["id"], "status": r["status"],
+              "lifecycle": r["lifecycle"]}
+    if r["status"] == "approved" and not r.get("duplicate"):
+        from app.routers.actions import dispatch
+        try:
+            result["dispatch"] = dispatch(UUID(r["id"]), p)
+        except HTTPException as exc:
+            result["dispatch"] = {"refused": True, "reason": exc.detail}
+    return result
+
+
 MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_BYTES = 25 * 1024 * 1024
@@ -319,6 +419,7 @@ async def assistant_with_files(question: str = Form(default="", max_length=2000)
 
 @router.post("/assistant/ask")
 def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
+    may_act = rbac.allowed(p.roles, "actions.propose")
     with db.tenant_tx(p.tenant_id) as cur:
         enabled = _enabled(cur)
         cur.execute("SELECT protection_status, count(*) AS n FROM aav.devices WHERE retired_at IS NULL "
@@ -330,14 +431,21 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
         cur.execute("SELECT id::text AS id, subject_label, expected_control, severity, due_date::text AS due "
                     "FROM aav.security_gaps WHERE status = 'open' ORDER BY severity DESC, opened_at LIMIT 15")
         gaps = cur.fetchall()
+    actionable = {k: {"risk": a.risk, "params": sorted(a.params)} for k, a in CATALOGUE.items()
+                 if k in ASSISTANT_ACTION_TYPES} if may_act else {}
     context = {"devices_by_status": devices, "open_incidents": incidents, "open_gaps": gaps, "help": HELP_TOPICS,
-               "question": body.question}
+               "question": body.question, "actions_you_may_request": actionable}
     q = body.question.lower()
     fallback = [v for k, v in HELP_TOPICS.items() if k in q] or \
         [f"Devices by status: {devices or 'none enrolled'}. Open incidents: {len(incidents)}. Open gaps: {len(gaps)}."]
     out = {"engine": "rules", "answer": " ".join(fallback), "citations": []}
+    action = _rules_assistant_action(body.question) if may_act else None
     res = llm.complete("assistant", "Answer the question using only data. Return JSON {\"answer\": str, "
-                       "\"citations\": [id]} citing incident or gap ids you used. If data does not answer it, say so.",
+                       "\"citations\": [id], \"action\": null | {\"action_type\": str, \"targets\": [str], "
+                       "\"params\": {}, \"reason\": str}} citing incident or gap ids you used. \"action_type\" "
+                       "must be a key of data.actions_you_may_request or null; \"targets\" are device hostnames "
+                       "or ids from data; never invent one. Only set \"action\" when the question is clearly "
+                       "asking you to do something now, not merely asking how to do it or about past activity.",
                        context, tenant_id=p.tenant_id, language=_lang(body.language),
                        max_tokens=PLAYBOOKS["assistant"]["budget_tokens"]) if enabled else None
     data = res.json() if res else None
@@ -345,10 +453,15 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
         known = {i["id"] for i in incidents} | {g["id"] for g in gaps}
         out = {"engine": f"llm:{res.provider}:{res.model}", "answer": data["answer"][:3000],
                "citations": [c for c in data.get("citations", []) if c in known]}
+        if may_act and isinstance(data.get("action"), dict):
+            action = data["action"]
+    action_result = None
     with db.tenant_tx(p.tenant_id) as cur:
+        if action:
+            action_result = _try_assistant_action(cur, p, action)
         audit.record(cur, tenant_id=p.tenant_id, actor=PLAYBOOKS["assistant"]["actor"], action="ai.assistant",
-                     target="", detail={"engine": out["engine"], "requested_by": p.actor})
-    return {**out, "playbook": {"role": "assistant", **PLAYBOOKS["assistant"]}}
+                     target="", detail={"engine": out["engine"], "requested_by": p.actor, "action": action_result})
+    return {**out, "action": action_result, "playbook": {"role": "assistant", **PLAYBOOKS["assistant"]}}
 
 
 def _source_hash(text: str) -> str:

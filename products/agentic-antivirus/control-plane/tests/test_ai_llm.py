@@ -234,3 +234,66 @@ def test_assistant_attachment_limits(incident):
     assert admin.post("/v1/assistant/ask-with-files", data={"question": "x"}).status_code == 422
     many = _files(*[(f"f{i}.txt", b"x") for i in range(21)])
     assert admin.post("/v1/assistant/ask-with-files", data={"question": "x"}, files=many).status_code == 413
+
+
+# ---------------------------------------------------------------------------------- assistant actions
+# The assistant can turn a plain-language chat request into a real action, but only through the exact
+# same propose()/decide()/governance.evaluate() pipeline as every other caller, only for the small
+# explicitly allow-listed S0 "auto" action types (run_scan, collect_metadata), and only for a caller
+# who already holds actions.propose. Nothing approval-gated or destructive ever auto-executes from chat.
+
+def test_assistant_runs_a_scan_from_plain_language_without_a_model(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")   # rules fallback only -- no model in the loop at all
+    out = admin.post("/v1/assistant/ask", json={"question": "please run a quick scan on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "run_scan"
+    assert out["action"]["status"] == "approved"            # run_scan is S0/auto: no approval needed
+    assert "dispatch" in out["action"]
+    jobs = admin.get("/v1/actions?status=approved").json()
+    assert any(j["action_type"] == "run_scan" for j in jobs)
+
+
+def test_assistant_without_actions_propose_permission_never_acts(incident, invite):
+    admin, analyst, dev, iid = incident
+    auditor = invite(admin, "auditor")   # read-only role: no actions.propose at all
+    llm.configure(api_key="", ollama_url="")
+    out = auditor.post("/v1/assistant/ask", json={"question": "please run a quick scan on ai-ws-1"}).json()
+    assert out["action"] is None        # the rules fallback never even attempts the action for this role
+    jobs = admin.get("/v1/actions?status=approved").json()
+    assert not any(j["action_type"] == "run_scan" for j in jobs)
+
+
+def test_assistant_cannot_be_talked_into_an_approval_tier_action(incident, admin_sql):
+    """Even if a model's JSON reply asks for isolate_device, the assistant ignores it: only the small
+    allow-listed S0 set (run_scan, collect_metadata) can ever come out of chat -- an approval-tier action
+    can only still be filed by the ordinary POST /v1/actions flow, where it stays a pending proposal."""
+    admin, analyst, dev, iid = incident
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        reply = {"answer": "isolating now", "citations": [],
+                 "action": {"action_type": "isolate_device", "targets": [dev["device_id"]],
+                            "params": {"expires_minutes": 60}, "reason": "chat request"}}
+        import httpx as _httpx
+        return _httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                          "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key")
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
+        out = admin.post("/v1/assistant/ask", json={"question": "isolate this device right now"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"] is None     # isolate_device is not in the assistant's allow-list: silently dropped
+    rows = admin_sql("SELECT * FROM aav.action_requests WHERE action_type = 'isolate_device' AND tenant_id = %s",
+                     admin.tenant_id)
+    assert len(rows) == 0            # and nothing was filed for this tenant, pending or otherwise
+
+
+def test_assistant_reports_unknown_device_instead_of_guessing(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "run a quick scan on totally-unknown-host-xyz"}).json()
+    assert out["action"]["status"] == "not_found"
+    assert "totally-unknown-host-xyz" in out["action"]["message"]
