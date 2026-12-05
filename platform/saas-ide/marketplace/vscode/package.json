@@ -80,11 +80,17 @@
     "package": "vsce package --no-dependencies --out aepx-agentic-ide.vsix"
   },
   "devDependencies": {
-    "@vscode/vsce": "3.2.1"
+    "@vscode/vsce": "3.9.2"
   },
   "icon": "icon.png",
   "galleryBanner": {
     "color": "#0b1220",
     "theme": "dark"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "glob": "^15.0.0",
+      "minimatch": "^11.0.10"
+    }
   }
 }

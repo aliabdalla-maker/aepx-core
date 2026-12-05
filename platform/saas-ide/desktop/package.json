@@ -126,5 +126,8 @@
     "portable": {
       "artifactName": "AEP-X-IDE-Portable-${version}.${ext}"
     }
+  },
+  "overrides": {
+    "tar": "^8.1.3"
   }
 }
