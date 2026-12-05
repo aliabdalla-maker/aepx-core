@@ -12,11 +12,13 @@ so scanning, detection, alerting and manual response never depend on a model.
                 as every other caller: an "auto" tier action (e.g. run_scan) executes immediately;
                 quarantine_file resolves its path/sha256 only from the device's own recorded detection
                 (never from chat text or model output) and auto-executes only when decide() itself
-                confirms a published malware signature match; an "approval" or "admin_reason" tier
-                action (isolate_device, suspend_account, ...) only ever files a pending request that
-                still needs a human approval click. The assistant can never invent an action outside
-                CATALOGUE, never acts beyond the asking user's own roles, and never bypasses
-                governance.evaluate(). See PLAYBOOKS["assistant"] for the exact contract.
+                confirms a published malware signature match; isolate_device (an "approval" tier action,
+                catalogue-asserted at import time) only ever files a pending request awaiting a human
+                approval click -- decide()'s "approval" branch has no auto or admin-self path for it, so
+                nothing the assistant or a model supplies can make it execute on its own. The assistant
+                can never invent an action outside CATALOGUE, never acts beyond the asking user's own
+                roles, and never bypasses governance.evaluate(). See PLAYBOOKS["assistant"] for the exact
+                contract.
   translator    UI catalogue keys -> machine translations, labelled until reviewed      (platform admin)
 
 Kill switch: settings llm_providers.enabled = false for a tenant turns every model call off (rules only).
@@ -48,7 +50,7 @@ PLAYBOOKS = {
                "tools": [], "budget_tokens": 900, "may_write": False},
     "remediation": {"version": "1.0.0", "actor": "ai:remediation", "sources": ["incident timeline (sanitised)",
                     "action catalogue"], "tools": ["actions.propose"], "budget_tokens": 1200, "may_write": "proposals only"},
-    "assistant": {"version": "1.3.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
+    "assistant": {"version": "1.4.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
                   "open security gaps", "help topics", "files, folders, images and camera captures the user attaches "
                   "(scanned first, never stored)"], "tools": ["detection engine scan", "actions.propose (same governed "
                   "catalogue as every other caller; requires the asking user to hold actions.propose)"],
@@ -56,9 +58,11 @@ PLAYBOOKS = {
                   "may_write": "run_scan/collect_metadata (S0 'auto') execute immediately for a caller with "
                   "actions.propose; quarantine_file resolves path/sha256 only from the device's own recorded "
                   "detection (never from chat text or model output) and only auto-executes when decide() confirms "
-                  "a published malware signature match, else it files an ordinary pending approval; every other "
-                  "action type only ever files a pending proposal that still needs a human approval click -- "
-                  "nothing destructive ever auto-executes from chat on say-so alone"},
+                  "a published malware signature match, else it files an ordinary pending approval; isolate_device "
+                  "only ever files a pending approval request (decide() always routes its 'approval' default there, "
+                  "never auto or admin-self) -- it can be requested from chat but never executed by chat; every "
+                  "other action type is simply not in the assistant's allow-list at all -- nothing destructive "
+                  "ever auto-executes from chat on say-so alone"},
     "translator": {"version": "1.0.0", "actor": "ai:translator", "sources": ["shared/i18n/en.json"], "tools": [],
                    "budget_tokens": 4000, "may_write": "aav.translations (labelled machine:llm)"},
 }
@@ -243,6 +247,20 @@ def _resolve_device_refs(cur, refs: list[str]) -> tuple[list[str], list[str]]:
 # detection signature; otherwise it degrades to an ordinary pending approval, exactly like any other
 # approval-tier proposal. Nothing more destructive than that ever comes out of chat.
 ASSISTANT_ACTION_TYPES = ("run_scan", "collect_metadata", "quarantine_file")
+
+# Approval-tier actions the assistant may *request* but can never cause to execute: CATALOGUE routes
+# these through decide()'s plain "approval" branch, which has no auto or admin-self path, so the
+# result is always a pending action_request awaiting a human's approval click -- same as if the user
+# had opened the Devices page and clicked "Isolate" themselves. The assertion right below is a
+# one-time, import-time guard: if the catalogue ever changed isolate_device's default away from
+# "approval", this would fail loudly instead of silently letting chat start auto-executing it.
+ASSISTANT_FILE_ONLY_ACTION_TYPES = ("isolate_device",)
+for _t in ASSISTANT_FILE_ONLY_ACTION_TYPES:
+    assert CATALOGUE[_t].default == "approval", \
+        f"{_t} is no longer catalogued as 'approval' -- review before letting the assistant request it"
+del _t
+ASSISTANT_ALLOWED_ACTION_TYPES = ASSISTANT_ACTION_TYPES + ASSISTANT_FILE_ONLY_ACTION_TYPES
+
 _SCAN_WORDS = {"quick": "quick", "fast": "quick", "full": "full", "deep": "full", "complete": "full",
               "targeted": "targeted", "custom": "targeted"}
 _SCAN_RE = re.compile(
@@ -255,12 +273,21 @@ _QUARANTINE_RE = re.compile(
     # "what does quarantine mean?" or "how do I quarantine a file?" still just answers the question.
     r"\b(?:please\s+)?(?:quarantine|isolate and quarantine)\s+(?:the\s+|that\s+|this\s+)?file\b"
     r"(?:\s+(?:on|for|from)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
+_ISOLATE_RE = re.compile(
+    # "isolate [the] device [on <ref>]" -- deliberately requires the word "device" right after the
+    # imperative (not just "isolate ai-ws-1") so this can't fire on "isolate and quarantine the file",
+    # which _QUARANTINE_RE already owns.
+    r"\b(?:please\s+)?isolate\s+(?:the\s+|that\s+|this\s+)?device\b"
+    r"(?:\s+(?:on|for|from)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
+_DURATION_RE = re.compile(r"\bfor\s+(\d{1,5})\s*(minute|minutes|hour|hours|day|days)\b", re.IGNORECASE)
+_DURATION_MULT = {"minute": 1, "minutes": 1, "hour": 60, "hours": 60, "day": 1440, "days": 1440}
+_ISOLATE_DEFAULT_MINUTES = 60
 
 
 def _rules_assistant_action(question: str) -> dict | None:
-    """Deterministic fallback so "run a scan" / "quarantine the file on ..." work even with the LLM
-    disabled or off. Only ever proposes run_scan or quarantine_file: the small set a plain-language
-    chat command can trigger without a model in the loop."""
+    """Deterministic fallback so "run a scan" / "quarantine the file on ..." / "isolate the device on
+    ..." work even with the LLM disabled or off. Only ever proposes an ASSISTANT_ALLOWED_ACTION_TYPES
+    member: the small set a plain-language chat command can trigger without a model in the loop."""
     m = _SCAN_RE.search(question)
     if m:
         scan_type = _SCAN_WORDS.get((m.group(1) or "").lower(), "quick")
@@ -271,6 +298,19 @@ def _rules_assistant_action(question: str) -> dict | None:
     if m:
         targets = [m.group(1)] if m.group(1) else []
         return {"action_type": "quarantine_file", "targets": targets, "params": {},
+                "reason": "assistant chat request"}
+    m = _ISOLATE_RE.search(question)
+    if m:
+        targets = [m.group(1)] if m.group(1) else []
+        dm = _DURATION_RE.search(question)
+        minutes = min(int(dm.group(1)) * _DURATION_MULT[dm.group(2).lower()], 7 * 24 * 60) if dm \
+            else _ISOLATE_DEFAULT_MINUTES
+        # expires_minutes still goes through catalogue.validate_params()'s own 1..10080 range check
+        # (app/catalogue.py) before anything is filed -- this clamp just keeps an obviously-wrong
+        # chat-parsed duration (e.g. "for 999999 hours") from reaching the approver as a 422 instead
+        # of a sane, reviewable request.
+        minutes = max(1, minutes)
+        return {"action_type": "isolate_device", "targets": targets, "params": {"expires_minutes": minutes},
                 "reason": "assistant chat request"}
     return None
 
@@ -300,8 +340,8 @@ def _try_assistant_action(cur, p: Principal, action: dict | None) -> dict | None
     if not action or not rbac.allowed(p.roles, "actions.propose"):
         return None
     action_type = action.get("action_type")
-    if action_type not in ASSISTANT_ACTION_TYPES or action_type not in CATALOGUE:
-        return None   # the assistant may only ever trigger the small, explicitly allow-listed S0 set
+    if action_type not in ASSISTANT_ALLOWED_ACTION_TYPES or action_type not in CATALOGUE:
+        return None   # the assistant may only ever trigger the small, explicitly allow-listed set
     refs = [str(t) for t in (action.get("targets") or [])][:20]
     if not refs:
         # The action catalogue (unlike the dedicated /v1/scans endpoint) always needs an explicit
@@ -337,6 +377,13 @@ def _try_assistant_action(cur, p: Principal, action: dict | None) -> dict | None
         return {"attempted": action_type, "status": "rejected", "message": str(exc)[:500]}
     result = {"attempted": action_type, "action_request_id": r["id"], "status": r["status"],
               "lifecycle": r["lifecycle"]}
+    # Belt-and-suspenders: a file-only action type should never come back "approved" (decide()'s
+    # "approval" branch has no auto/admin-self path for it) -- if it somehow did, refuse to dispatch
+    # from chat rather than trust that invariant blindly, and surface it clearly instead of executing.
+    if action_type in ASSISTANT_FILE_ONLY_ACTION_TYPES and r["status"] == "approved":
+        result["dispatch"] = {"refused": True,
+                              "reason": "file-only action type unexpectedly approved; not dispatching from chat"}
+        return result
     if r["status"] == "approved" and not r.get("duplicate"):
         from app.routers.actions import dispatch
         try:
@@ -480,7 +527,7 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
                     "FROM aav.security_gaps WHERE status = 'open' ORDER BY severity DESC, opened_at LIMIT 15")
         gaps = cur.fetchall()
     actionable = {k: {"risk": a.risk, "params": sorted(a.params)} for k, a in CATALOGUE.items()
-                 if k in ASSISTANT_ACTION_TYPES} if may_act else {}
+                 if k in ASSISTANT_ALLOWED_ACTION_TYPES} if may_act else {}
     context = {"devices_by_status": devices, "open_incidents": incidents, "open_gaps": gaps, "help": HELP_TOPICS,
                "question": body.question, "actions_you_may_request": actionable}
     q = body.question.lower()
@@ -494,8 +541,11 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
                        "must be a key of data.actions_you_may_request or null; \"targets\" are device hostnames "
                        "or ids from data; never invent one. For quarantine_file leave \"params\" empty -- the "
                        "file to quarantine is always resolved from the device's own recorded detection, never "
-                       "from this answer. Only set \"action\" when the question is clearly asking you to do "
-                       "something now, not merely asking how to do it or about past activity.",
+                       "from this answer. isolate_device needs \"params\": {\"expires_minutes\": int}; it only "
+                       "ever files a pending request awaiting a human's approval click, it never isolates the "
+                       "device itself, so say that plainly when you set this action. Only set \"action\" when "
+                       "the question is clearly asking you to do something now, not merely asking how to do it "
+                       "or about past activity.",
                        context, tenant_id=p.tenant_id, language=_lang(body.language),
                        max_tokens=PLAYBOOKS["assistant"]["budget_tokens"]) if enabled else None
     data = res.json() if res else None
