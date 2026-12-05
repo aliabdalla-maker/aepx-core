@@ -1,0 +1,12 @@
+{
+  "assistant.attachmentAnswer.clean": "No known malware was found. A clean result means no rule matched; it is not a guarantee.",
+  "assistant.attachmentAnswer.malicious": "Malicious: {list}. Do not open these files. If they came from one of your devices, run a full scan of that device from Devices; detections there are quarantined.",
+  "assistant.attachmentAnswer.scanned": "Scanned {count} attachment(s).",
+  "assistant.attachmentAnswer.unscanned": "No detection rules are published yet, so the files could not be scanned.",
+  "assistant.fallback.status": "Devices by status: {devices}. Open incidents: {incidents}. Open gaps: {gaps}. Pending approvals: {pending}. Active quarantines: {quarantines}.",
+  "assistant.help.gaps": "Security shows Protected, Degraded, Unprotected and Unknown devices and every open gap with its owner.",
+  "assistant.help.isolation": "Isolating a device needs approval; the management connection stays open; it expires automatically.",
+  "assistant.help.quarantine": "Quarantined files cannot run. Restoring needs an administrator, a reason and a clean rescan.",
+  "assistant.help.recovery": "After an incident: contain, quarantine/remove, mitigate, rescan, then approve return to service.",
+  "assistant.help.scan": "Run a quick, full or targeted scan from Devices; progress, gaps and cancellation are on Security."
+}

@@ -50,9 +50,9 @@ PLAYBOOKS = {
                "tools": [], "budget_tokens": 900, "may_write": False},
     "remediation": {"version": "1.0.0", "actor": "ai:remediation", "sources": ["incident timeline (sanitised)",
                     "action catalogue"], "tools": ["actions.propose"], "budget_tokens": 1200, "may_write": "proposals only"},
-    "assistant": {"version": "1.5.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
+    "assistant": {"version": "1.6.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
                   "open security gaps", "pending approvals", "active quarantines", "help topics", "files, folders, "
-                  "images and camera captures the user attaches (scanned first, never stored)"],
+                  "images, camera captures, audio and video the user attaches (scanned first, never stored)"],
                   "tools": ["detection engine scan", "actions.propose (same governed catalogue as every other "
                   "caller; requires the asking user to hold actions.propose)"],
                   "budget_tokens": 900,
@@ -65,7 +65,15 @@ PLAYBOOKS = {
                   "admin-self) -- they can be requested from chat but never executed by chat; every other action "
                   "type is simply not in the assistant's allow-list at all -- nothing destructive ever "
                   "auto-executes from chat on say-so alone. Status summaries (pending approvals, active "
-                  "quarantines) are read-only and never write anything."},
+                  "quarantines) are read-only and never write anything. Replies in the caller's requested "
+                  "language (BCP 47 tag): the LLM path already did this, and the rules-based fallback used "
+                  "whenever the LLM is off/disabled/erroring now does too, via a small, separately-maintained "
+                  "assistant message catalogue (shared/i18n/assistant/, distinct from the UI catalogue's "
+                  "100-locale completeness guarantee) that falls back to English for any locale/key not yet "
+                  "translated. Attached audio and video are scanned and correctly typed in the file report "
+                  "the same as any other attachment, but -- like any non-image, non-text attachment -- their "
+                  "content never reaches a model, only their metadata and scan verdict (no provider this app "
+                  "calls accepts raw audio/video for understanding)."},
     "translator": {"version": "1.0.0", "actor": "ai:translator", "sources": ["shared/i18n/en.json"], "tools": [],
                    "budget_tokens": 4000, "may_write": "aav.translations (labelled machine:llm)"},
 }
@@ -438,7 +446,19 @@ MAX_IMAGE_BYTES = 3_750_000   # provider limit for one image
 TEXT_EXCERPT = 4000
 _MAGIC = [(b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"),
           (b"PK\x03\x04", "application/zip"), (b"%PDF", "application/pdf"), (b"MZ", "application/x-msdownload"),
-          (b"\x7fELF", "application/x-elf")]
+          (b"\x7fELF", "application/x-elf"),
+          # Audio: recognised so the scan report labels them correctly (sha256, scan verdict, size cap
+          # all already apply the same as any other attachment type) -- never sent to the model as
+          # "images" (see llm.IMAGE_TYPES, unchanged) because no provider this app calls accepts raw
+          # audio bytes for understanding; only an audio file's metadata and scan verdict reach a model.
+          (b"ID3", "audio/mpeg"), (b"\xff\xfb", "audio/mpeg"), (b"\xff\xf3", "audio/mpeg"), (b"\xff\xf2", "audio/mpeg"),
+          (b"OggS", "audio/ogg"), (b"fLaC", "audio/flac"),
+          # Video: recognised for the same reason -- scanned and reported like any other attachment,
+          # never sent to a model (no provider here accepts raw video bytes either).
+          (b"\x1a\x45\xdf\xa3", "video/webm")]
+
+_FTYP_VIDEO_BRANDS = {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"qt  ", b"3gp4", b"3gp5"}
+_FTYP_AUDIO_BRANDS = {b"M4A ", b"M4B "}
 
 
 def _sniff(data: bytes) -> str:
@@ -446,8 +466,23 @@ def _sniff(data: bytes) -> str:
     for magic, kind in _MAGIC:
         if data.startswith(magic):
             return kind
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
+    if data[:4] == b"RIFF" and len(data) >= 12:
+        riff_kind = data[8:12]
+        if riff_kind == b"WEBP":
+            return "image/webp"
+        if riff_kind == b"WAVE":
+            return "audio/wav"
+        if riff_kind == b"AVI ":
+            return "video/x-msvideo"
+    if data[4:8] == b"ftyp" and len(data) >= 12:
+        # MP4-family container (ISO base media file format): mp4/mov video, m4a/m4b audio, 3gp, all
+        # share this "ftyp" box signature at offset 4 -- the brand at offset 8 says which.
+        brand = data[8:12]
+        if brand in _FTYP_AUDIO_BRANDS:
+            return "audio/mp4"
+        if brand in _FTYP_VIDEO_BRANDS:
+            return "video/mp4"
+        return "video/mp4"   # an unrecognised ftyp brand is still, overwhelmingly, video in practice
     head = data[:8192]
     if b"\x00" not in head:
         try:
@@ -489,18 +524,18 @@ def inspect_attachments(items: list[tuple[str, bytes]]) -> tuple[list[dict], lis
     return report, excerpts, images
 
 
-def _rules_attachment_answer(report: list[dict]) -> str:
+def _rules_attachment_answer(report: list[dict], language: str = i18n.FALLBACK) -> str:
+    lang = _lang(language)
     bad = [r for r in report if r["verdict"] == "malicious"]
     unscanned = [r for r in report if r["verdict"] == "not_scanned"]
-    parts = [f"Scanned {len(report)} attachment(s)."]
+    parts = [i18n.t(lang, "assistant.attachmentAnswer.scanned", count=len(report))]
     if bad:
-        parts.append("Malicious: " + "; ".join(f"{r['name']} ({r['detection']['title']})" for r in bad) +
-                     ". Do not open these files. If they came from one of your devices, run a full scan of that device "
-                     "from Devices; detections there are quarantined.")
+        bad_list = "; ".join(f"{r['name']} ({r['detection']['title']})" for r in bad)
+        parts.append(i18n.t(lang, "assistant.attachmentAnswer.malicious", list=bad_list))
     elif unscanned:
-        parts.append("No detection rules are published yet, so the files could not be scanned.")
+        parts.append(i18n.t(lang, "assistant.attachmentAnswer.unscanned"))
     else:
-        parts.append("No known malware was found. A clean result means no rule matched; it is not a guarantee.")
+        parts.append(i18n.t(lang, "assistant.attachmentAnswer.clean"))
     return " ".join(parts)
 
 
@@ -527,7 +562,7 @@ async def assistant_with_files(question: str = Form(default="", max_length=2000)
     with db.tenant_tx(p.tenant_id) as cur:
         enabled = _enabled(cur)
     q = question.strip() or "What are these files, and are they safe?"
-    out = {"engine": "rules", "answer": _rules_attachment_answer(report), "citations": []}
+    out = {"engine": "rules", "answer": _rules_attachment_answer(report, language), "citations": []}
     res = llm.complete("assistant", "The user attached files. data.files is the engine scan report (authoritative "
                        "verdicts); data.text_excerpts are excerpts of clean text files; images are attached. Answer "
                        "data.question about them. Never contradict a scan verdict, never call a file safe beyond "
@@ -576,10 +611,15 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
     context = {"devices_by_status": devices, "open_incidents": incidents, "open_gaps": gaps,
                "pending_approvals": pending_approvals, "active_quarantines": active_quarantines,
                "help": HELP_TOPICS, "question": body.question, "actions_you_may_request": actionable}
+    lang = _lang(body.language)
     q = body.question.lower()
-    fallback = [v for k, v in HELP_TOPICS.items() if k in q] or \
-        [f"Devices by status: {devices or 'none enrolled'}. Open incidents: {len(incidents)}. Open gaps: {len(gaps)}. "
-         f"Pending approvals: {pending_approvals}. Active quarantines: {active_quarantines}."]
+    # The rules-based fallback is a real answer path (used whenever the LLM is off, disabled for the
+    # tenant, or errors), not just a stopgap -- so it respects body.language the same way the LLM path
+    # already does, via i18n.t()'s own fallback_chain (exact locale -> base language -> English) rather
+    # than always answering in English regardless of what was asked for.
+    fallback = [i18n.t(lang, f"assistant.help.{k}") for k in HELP_TOPICS if k in q] or \
+        [i18n.t(lang, "assistant.fallback.status", devices=devices or "none enrolled", incidents=len(incidents),
+                gaps=len(gaps), pending=pending_approvals, quarantines=active_quarantines)]
     out = {"engine": "rules", "answer": " ".join(fallback), "citations": []}
     action = _rules_assistant_action(body.question) if may_act else None
     res = llm.complete("assistant", "Answer the question using only data. Return JSON {\"answer\": str, "
@@ -598,7 +638,7 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
                        "plainly whenever you set one of these actions. Only set \"action\" when the question is "
                        "clearly asking you to do something now, not merely asking how to do it or about past "
                        "activity.",
-                       context, tenant_id=p.tenant_id, language=_lang(body.language),
+                       context, tenant_id=p.tenant_id, language=lang,
                        max_tokens=PLAYBOOKS["assistant"]["budget_tokens"]) if enabled else None
     data = res.json() if res else None
     if isinstance(data, dict) and isinstance(data.get("answer"), str):

@@ -236,6 +236,125 @@ def test_assistant_attachment_limits(incident):
     assert admin.post("/v1/assistant/ask-with-files", data={"question": "x"}, files=many).status_code == 413
 
 
+# WAV: "RIFF" + 4-byte size + "WAVE"; MP3: ID3 tag; OGG: "OggS"; FLAC: "fLaC"; MP4 video: "ftyp" at
+# offset 4 with an ISO-base-media video brand at offset 8; M4A audio: same "ftyp" box, audio brand;
+# WebM: the EBML header all Matroska-family containers start with.
+WAV = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16
+MP3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 16
+OGG = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * 10
+FLAC = b"fLaC\x00\x00\x00\x22" + b"\x00" * 16
+MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 8
+M4A = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A mp42" + b"\x00" * 8
+WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 16
+AVI = b"RIFF\x24\x00\x00\x00AVI LIST" + b"\x00" * 8
+
+
+@pytest.mark.parametrize("data,expected", [
+    (WAV, "audio/wav"), (MP3, "audio/mpeg"), (OGG, "audio/ogg"), (FLAC, "audio/flac"),
+    (MP4, "video/mp4"), (M4A, "audio/mp4"), (WEBM, "video/webm"), (AVI, "video/x-msvideo"),
+    (PNG, "image/png"), (b"not any known format, just plain ascii text", "text/plain"),
+    (b"\x00\x01\x02\x03 binary noise, no magic match", "application/octet-stream"),
+])
+def test_sniff_recognises_audio_video_alongside_existing_types(data, expected):
+    """_sniff() never trusts a filename or claimed content-type -- content only. Audio/video recognition
+    is additive: every previously-recognised type (image/zip/pdf/exe/elf/text/octet-stream) must still
+    resolve exactly as before."""
+    from app.routers.ai import _sniff
+    assert _sniff(data) == expected
+
+
+def test_assistant_scans_audio_and_video_but_never_sends_them_to_the_model(incident):
+    """Audio/video attachments get the same scan-report treatment as any other file (sha256, verdict,
+    correct type) but are never added to "images" -- no provider this app calls accepts raw audio/video
+    bytes for understanding (see llm.IMAGE_TYPES), so only their metadata and scan verdict ever reach a
+    model, same guarantee as a malicious file's content never reaching one."""
+    admin = incident[0]
+    r = admin.post("/v1/assistant/ask-with-files", data={"question": "what are these?"},
+                   files=_files(("voice-memo.wav", WAV), ("clip.mp4", MP4), ("photo.png", PNG)))
+    assert r.status_code == 200, r.text
+    rep = {f["name"]: f for f in r.json()["files"]}
+    assert rep["voice-memo.wav"]["type"] == "audio/wav" and rep["voice-memo.wav"]["verdict"] == "clean"
+    assert rep["clip.mp4"]["type"] == "video/mp4" and rep["clip.mp4"]["verdict"] == "clean"
+    assert rep["photo.png"]["type"] == "image/png"
+    assert r.json()["images_sent_to_model"] == 0   # LLM disabled here, but even enabled only the PNG would qualify
+
+
+# ------------------------------------------------------------------------------------- multi-language
+# The rules-based fallback (used whenever the LLM is off, disabled for the tenant, or errors) is a real
+# answer path, not just a stopgap, so it must respect body.language the same way an LLM-generated answer
+# already does -- via i18n.t()'s own fallback_chain (exact locale -> base language -> English), not
+# always English regardless of what was asked for.
+
+def test_i18n_t_walks_the_fallback_chain_and_substitutes_params(monkeypatch):
+    from app import i18n
+    real_load = i18n._load_assistant
+    fake = {"sw": {"assistant.fallback.status": "Vifaa: {devices}."},
+            "zh-Hans": {}}   # present in LOCALES but no translation yet for this key
+    monkeypatch.setattr(i18n, "_load_assistant", lambda loc: fake[loc] if loc in fake else real_load(loc))
+    assert i18n.t("sw", "assistant.fallback.status", devices=3) == "Vifaa: 3."
+    # no sw translation for this other key -> falls back to the real English catalogue file
+    assert i18n.t("sw", "assistant.help.scan").startswith("Run a quick, full or targeted scan")
+    # zh-Hans has no translation at all for this key -> falls all the way back to English
+    assert i18n.t("zh-Hans", "assistant.fallback.status", devices=3).startswith("Devices by status: 3")
+    # a key that exists nowhere, even in English, is returned unresolved rather than raising
+    assert i18n.t("en", "assistant.nonexistent.key") == "assistant.nonexistent.key"
+
+
+def test_i18n_t_never_raises_on_a_missing_or_malformed_placeholder(monkeypatch):
+    from app import i18n
+    monkeypatch.setattr(i18n, "_load_assistant", lambda loc: {"k.extra_param_ignored": "Hello {name}",
+                                                               "k.missing_param": "Hello {missing}"}
+                        if loc == "en" else {})
+    assert i18n.t("en", "k.extra_param_ignored", name="Ali", unused=1) == "Hello Ali"
+    assert i18n.t("en", "k.missing_param") == "Hello {missing}"   # degrades visibly, never a 500
+
+
+def test_assistant_rules_fallback_respects_language(incident, monkeypatch):
+    from app import i18n
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    real_load = i18n._load_assistant
+
+    def fake_load(loc):
+        if loc == "sw":
+            return {"assistant.fallback.status": "Vifaa kwa hali: {devices}. Matukio wazi: {incidents}. "
+                    "Mapengo wazi: {gaps}. Idhini zinazosubiri: {pending}. Karantini hai: {quarantines}."}
+        return real_load(loc)
+    monkeypatch.setattr(i18n, "_load_assistant", fake_load)
+    out = admin.post("/v1/assistant/ask", json={"question": "how are we doing", "language": "sw"}).json()
+    assert out["engine"] == "rules"
+    assert out["answer"].startswith("Vifaa kwa hali:")
+    # a locale with no translation for this key at all still answers, in English, rather than erroring
+    out_en = admin.post("/v1/assistant/ask", json={"question": "how are we doing", "language": "de"}).json()
+    assert out_en["answer"].startswith("Devices by status:")
+
+
+def test_assistant_rules_help_topic_respects_language(incident, monkeypatch):
+    from app import i18n
+    admin = incident[0]
+    llm.configure(api_key="", ollama_url="")
+    real_load = i18n._load_assistant
+    monkeypatch.setattr(i18n, "_load_assistant", lambda loc: {"assistant.help.scan": "Scannez depuis Appareils."}
+                        if loc == "fr" else real_load(loc))
+    out = admin.post("/v1/assistant/ask", json={"question": "how do I run a scan?", "language": "fr"}).json()
+    assert out["answer"] == "Scannez depuis Appareils."
+
+
+def test_assistant_attachment_answer_respects_language(incident, monkeypatch):
+    from conftest import eicar
+    from app import i18n
+    admin = incident[0]
+    llm.configure(api_key="", ollama_url="")
+    real_load = i18n._load_assistant
+    monkeypatch.setattr(i18n, "_load_assistant", lambda loc: {
+        "assistant.attachmentAnswer.scanned": "{count} fichier(s) analyse(s).",
+        "assistant.attachmentAnswer.malicious": "Dangereux : {list}.",
+    } if loc == "fr" else real_load(loc))
+    r = admin.post("/v1/assistant/ask-with-files", data={"question": "?", "language": "fr"},
+                   files=_files(("evil.com", eicar())))
+    assert r.json()["answer"].startswith("1 fichier(s) analyse(s). Dangereux :")
+
+
 # ---------------------------------------------------------------------------------- assistant actions
 # The assistant can turn a plain-language chat request into a real action, but only through the exact
 # same propose()/decide()/governance.evaluate() pipeline as every other caller, only for the small
