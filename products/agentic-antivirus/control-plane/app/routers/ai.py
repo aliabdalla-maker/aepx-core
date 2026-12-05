@@ -12,13 +12,13 @@ so scanning, detection, alerting and manual response never depend on a model.
                 as every other caller: an "auto" tier action (e.g. run_scan) executes immediately;
                 quarantine_file resolves its path/sha256 only from the device's own recorded detection
                 (never from chat text or model output) and auto-executes only when decide() itself
-                confirms a published malware signature match; isolate_device (an "approval" tier action,
-                catalogue-asserted at import time) only ever files a pending request awaiting a human
-                approval click -- decide()'s "approval" branch has no auto or admin-self path for it, so
-                nothing the assistant or a model supplies can make it execute on its own. The assistant
-                can never invent an action outside CATALOGUE, never acts beyond the asking user's own
-                roles, and never bypasses governance.evaluate(). See PLAYBOOKS["assistant"] for the exact
-                contract.
+                confirms a published malware signature match; isolate_device/terminate_process/
+                release_isolation/rollback_update (plain "approval" tier, catalogue-asserted at import
+                time) only ever file a pending request awaiting a human approval click -- decide()'s
+                "approval" branch has no auto or admin-self path for any of them, so nothing the
+                assistant or a model supplies can make one execute on its own. The assistant can never
+                invent an action outside CATALOGUE, never acts beyond the asking user's own roles, and
+                never bypasses governance.evaluate(). See PLAYBOOKS["assistant"] for the exact contract.
   translator    UI catalogue keys -> machine translations, labelled until reviewed      (platform admin)
 
 Kill switch: settings llm_providers.enabled = false for a tenant turns every model call off (rules only).
@@ -50,19 +50,22 @@ PLAYBOOKS = {
                "tools": [], "budget_tokens": 900, "may_write": False},
     "remediation": {"version": "1.0.0", "actor": "ai:remediation", "sources": ["incident timeline (sanitised)",
                     "action catalogue"], "tools": ["actions.propose"], "budget_tokens": 1200, "may_write": "proposals only"},
-    "assistant": {"version": "1.4.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
-                  "open security gaps", "help topics", "files, folders, images and camera captures the user attaches "
-                  "(scanned first, never stored)"], "tools": ["detection engine scan", "actions.propose (same governed "
-                  "catalogue as every other caller; requires the asking user to hold actions.propose)"],
+    "assistant": {"version": "1.5.0", "actor": "ai:assistant", "sources": ["device posture counts", "open incidents",
+                  "open security gaps", "pending approvals", "active quarantines", "help topics", "files, folders, "
+                  "images and camera captures the user attaches (scanned first, never stored)"],
+                  "tools": ["detection engine scan", "actions.propose (same governed catalogue as every other "
+                  "caller; requires the asking user to hold actions.propose)"],
                   "budget_tokens": 900,
                   "may_write": "run_scan/collect_metadata (S0 'auto') execute immediately for a caller with "
                   "actions.propose; quarantine_file resolves path/sha256 only from the device's own recorded "
                   "detection (never from chat text or model output) and only auto-executes when decide() confirms "
-                  "a published malware signature match, else it files an ordinary pending approval; isolate_device "
-                  "only ever files a pending approval request (decide() always routes its 'approval' default there, "
-                  "never auto or admin-self) -- it can be requested from chat but never executed by chat; every "
-                  "other action type is simply not in the assistant's allow-list at all -- nothing destructive "
-                  "ever auto-executes from chat on say-so alone"},
+                  "a published malware signature match, else it files an ordinary pending approval; "
+                  "isolate_device/terminate_process/release_isolation/rollback_update only ever file a pending "
+                  "approval request (decide() always routes their plain 'approval' default there, never auto or "
+                  "admin-self) -- they can be requested from chat but never executed by chat; every other action "
+                  "type is simply not in the assistant's allow-list at all -- nothing destructive ever "
+                  "auto-executes from chat on say-so alone. Status summaries (pending approvals, active "
+                  "quarantines) are read-only and never write anything."},
     "translator": {"version": "1.0.0", "actor": "ai:translator", "sources": ["shared/i18n/en.json"], "tools": [],
                    "budget_tokens": 4000, "may_write": "aav.translations (labelled machine:llm)"},
 }
@@ -252,9 +255,16 @@ ASSISTANT_ACTION_TYPES = ("run_scan", "collect_metadata", "quarantine_file")
 # these through decide()'s plain "approval" branch, which has no auto or admin-self path, so the
 # result is always a pending action_request awaiting a human's approval click -- same as if the user
 # had opened the Devices page and clicked "Isolate" themselves. The assertion right below is a
-# one-time, import-time guard: if the catalogue ever changed isolate_device's default away from
+# one-time, import-time guard: if the catalogue ever changed one of these defaults away from
 # "approval", this would fail loudly instead of silently letting chat start auto-executing it.
-ASSISTANT_FILE_ONLY_ACTION_TYPES = ("isolate_device",)
+#
+# All four are target_kind == "device", so they reuse _resolve_device_refs() unchanged. The other
+# approval-tier catalogue entries (suspend_account, revoke_sessions, apply_traffic_policy,
+# rollback_traffic_policy) target accounts/sessions/traffic policies, which have no hostname-style
+# resolver here yet -- deliberately left out of this allow-list rather than bolted on without one.
+# restore_file/add_exclusion are "admin_reason" (not "approval") -- an admin_reason action can be
+# self-approved by an admin proposer, so they are also deliberately excluded from chat for now.
+ASSISTANT_FILE_ONLY_ACTION_TYPES = ("isolate_device", "terminate_process", "release_isolation", "rollback_update")
 for _t in ASSISTANT_FILE_ONLY_ACTION_TYPES:
     assert CATALOGUE[_t].default == "approval", \
         f"{_t} is no longer catalogued as 'approval' -- review before letting the assistant request it"
@@ -282,12 +292,25 @@ _ISOLATE_RE = re.compile(
 _DURATION_RE = re.compile(r"\bfor\s+(\d{1,5})\s*(minute|minutes|hour|hours|day|days)\b", re.IGNORECASE)
 _DURATION_MULT = {"minute": 1, "minutes": 1, "hour": 60, "hours": 60, "day": 1440, "days": 1440}
 _ISOLATE_DEFAULT_MINUTES = 60
+_RELEASE_ISOLATION_RE = re.compile(
+    # "release isolation on <ref>" / "un-isolate the device on <ref>" / "stop isolating <ref>"
+    r"\b(?:please\s+)?(?:release(?:\s+the)?\s+isolation|un-?isolate\s+(?:the\s+|that\s+|this\s+)?device|"
+    r"stop\s+isolating(?:\s+the\s+|\s+that\s+|\s+this\s+)?device)\b"
+    r"(?:\s+(?:on|for|from)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
+_TERMINATE_RE = re.compile(
+    # "terminate process 1234 [on <ref>]" -- requires an explicit numeric pid right after the verb so
+    # this can't be confused with "terminate the session" or similar unrelated phrasing.
+    r"\b(?:please\s+)?(?:terminate|kill|stop)\s+process\s+(\d{1,10})\b"
+    r"(?:\s+(?:on|for|from)\s+([a-z0-9][a-z0-9_.\-]{1,62}))?", re.IGNORECASE)
 
 
 def _rules_assistant_action(question: str) -> dict | None:
     """Deterministic fallback so "run a scan" / "quarantine the file on ..." / "isolate the device on
-    ..." work even with the LLM disabled or off. Only ever proposes an ASSISTANT_ALLOWED_ACTION_TYPES
-    member: the small set a plain-language chat command can trigger without a model in the loop."""
+    ..." / "release isolation on ..." / "terminate process <pid> on ..." work even with the LLM
+    disabled or off. Only ever proposes an ASSISTANT_ALLOWED_ACTION_TYPES member: the small set a
+    plain-language chat command can trigger without a model in the loop. rollback_update has no rules
+    phrasing here (it needs a kind + version a plain regex can't sensibly guess) -- it can still be
+    requested through the LLM path, which files the exact same kind of pending approval."""
     m = _SCAN_RE.search(question)
     if m:
         scan_type = _SCAN_WORDS.get((m.group(1) or "").lower(), "quick")
@@ -311,6 +334,16 @@ def _rules_assistant_action(question: str) -> dict | None:
         # of a sane, reviewable request.
         minutes = max(1, minutes)
         return {"action_type": "isolate_device", "targets": targets, "params": {"expires_minutes": minutes},
+                "reason": "assistant chat request"}
+    m = _RELEASE_ISOLATION_RE.search(question)
+    if m:
+        targets = [m.group(1)] if m.group(1) else []
+        return {"action_type": "release_isolation", "targets": targets, "params": {},
+                "reason": "assistant chat request"}
+    m = _TERMINATE_RE.search(question)
+    if m:
+        targets = [m.group(2)] if m.group(2) else []
+        return {"action_type": "terminate_process", "targets": targets, "params": {"pid": int(m.group(1))},
                 "reason": "assistant chat request"}
     return None
 
@@ -526,26 +559,40 @@ def assistant(body: AskIn, p: Principal = Depends(need("kpi.read"))):
         cur.execute("SELECT id::text AS id, subject_label, expected_control, severity, due_date::text AS due "
                     "FROM aav.security_gaps WHERE status = 'open' ORDER BY severity DESC, opened_at LIMIT 15")
         gaps = cur.fetchall()
+        # Read-only posture counts for a proactive status summary -- never trigger an action, never
+        # write anything; just two more numbers a caller can ask for or that get folded into the
+        # ordinary rules-based answer so "how are we doing" is useful even with the LLM off.
+        cur.execute("SELECT count(*) AS n FROM aav.action_requests WHERE status = 'proposed'")
+        pending_approvals = cur.fetchone()["n"]
+        cur.execute("SELECT count(*) AS n FROM aav.quarantine_items WHERE status = 'quarantined'")
+        active_quarantines = cur.fetchone()["n"]
     actionable = {k: {"risk": a.risk, "params": sorted(a.params)} for k, a in CATALOGUE.items()
                  if k in ASSISTANT_ALLOWED_ACTION_TYPES} if may_act else {}
-    context = {"devices_by_status": devices, "open_incidents": incidents, "open_gaps": gaps, "help": HELP_TOPICS,
-               "question": body.question, "actions_you_may_request": actionable}
+    context = {"devices_by_status": devices, "open_incidents": incidents, "open_gaps": gaps,
+               "pending_approvals": pending_approvals, "active_quarantines": active_quarantines,
+               "help": HELP_TOPICS, "question": body.question, "actions_you_may_request": actionable}
     q = body.question.lower()
     fallback = [v for k, v in HELP_TOPICS.items() if k in q] or \
-        [f"Devices by status: {devices or 'none enrolled'}. Open incidents: {len(incidents)}. Open gaps: {len(gaps)}."]
+        [f"Devices by status: {devices or 'none enrolled'}. Open incidents: {len(incidents)}. Open gaps: {len(gaps)}. "
+         f"Pending approvals: {pending_approvals}. Active quarantines: {active_quarantines}."]
     out = {"engine": "rules", "answer": " ".join(fallback), "citations": []}
     action = _rules_assistant_action(body.question) if may_act else None
     res = llm.complete("assistant", "Answer the question using only data. Return JSON {\"answer\": str, "
                        "\"citations\": [id], \"action\": null | {\"action_type\": str, \"targets\": [str], "
-                       "\"params\": {}, \"reason\": str}} citing incident or gap ids you used. \"action_type\" "
-                       "must be a key of data.actions_you_may_request or null; \"targets\" are device hostnames "
-                       "or ids from data; never invent one. For quarantine_file leave \"params\" empty -- the "
-                       "file to quarantine is always resolved from the device's own recorded detection, never "
-                       "from this answer. isolate_device needs \"params\": {\"expires_minutes\": int}; it only "
-                       "ever files a pending request awaiting a human's approval click, it never isolates the "
-                       "device itself, so say that plainly when you set this action. Only set \"action\" when "
-                       "the question is clearly asking you to do something now, not merely asking how to do it "
-                       "or about past activity.",
+                       "\"params\": {}, \"reason\": str}} citing incident or gap ids you used. data.pending_approvals "
+                       "and data.active_quarantines are tenant-wide counts you may cite directly for a status/"
+                       "summary question -- they are read-only, never part of \"action\". \"action_type\" must be "
+                       "a key of data.actions_you_may_request or null; \"targets\" are device hostnames or ids "
+                       "from data; never invent one. For quarantine_file leave \"params\" empty -- the file to "
+                       "quarantine is always resolved from the device's own recorded detection, never from this "
+                       "answer. isolate_device needs \"params\": {\"expires_minutes\": int}; terminate_process "
+                       "needs \"params\": {\"pid\": int}; release_isolation and rollback_update take the params "
+                       "shown for them in data.actions_you_may_request. All four of isolate_device, "
+                       "terminate_process, release_isolation and rollback_update only ever file a pending "
+                       "request awaiting a human's approval click -- none of them acts by itself, so say that "
+                       "plainly whenever you set one of these actions. Only set \"action\" when the question is "
+                       "clearly asking you to do something now, not merely asking how to do it or about past "
+                       "activity.",
                        context, tenant_id=p.tenant_id, language=_lang(body.language),
                        max_tokens=PLAYBOOKS["assistant"]["budget_tokens"]) if enabled else None
     data = res.json() if res else None

@@ -362,6 +362,67 @@ def test_assistant_reports_unknown_device_instead_of_guessing(incident):
     assert "totally-unknown-host-xyz" in out["action"]["message"]
 
 
+# terminate_process and release_isolation: same "approval" tier and same device-targeting as
+# isolate_device -- decide() has no auto or admin-self path for either, so both always just file a
+# pending request.
+
+def test_assistant_terminate_process_files_a_pending_approval_from_plain_language(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please terminate process 4242 on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "terminate_process"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "terminate_process"]
+    assert match and match[0]["params"]["pid"] == 4242
+
+
+def test_assistant_release_isolation_files_a_pending_approval_from_plain_language(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please release isolation on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "release_isolation"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+
+
+def test_assistant_rollback_update_via_model_still_only_files_a_pending_approval(incident):
+    """rollback_update has no rules-based phrasing (it needs kind + version), so it is only ever
+    reachable through the LLM path -- still just a pending approval, same as every other file-only
+    action type."""
+    admin, analyst, dev, iid = incident
+
+    def handler(request):
+        reply = {"answer": "filing a rollback request", "citations": [],
+                 "action": {"action_type": "rollback_update", "targets": [dev["device_id"]],
+                            "params": {"kind": "detections", "version": "2026.11.01"}, "reason": "chat request"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key", cap=10.0, tenant_cap=5.0)
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
+        out = admin.post("/v1/assistant/ask", json={"question": "roll back the detections update"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"]["attempted"] == "rollback_update"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+
+
+def test_assistant_status_summary_reports_pending_approvals_and_quarantines(incident):
+    """A read-only tenant posture summary: never an action, works even with the LLM off."""
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    # file one isolate_device request so pending_approvals is non-zero and verifiable
+    admin.post("/v1/assistant/ask", json={"question": "please isolate the device on ai-ws-1"})
+    out = admin.post("/v1/assistant/ask", json={"question": "give me a status summary"}).json()
+    assert out["action"] is None   # a status question never triggers an action
+    assert "Pending approvals: 1" in out["answer"]
+    assert "Active quarantines: 0" in out["answer"]
+
+
 # quarantine_file is catalogued "auto_if_known_malware": decide() itself (not chat, not a model) is the
 # only thing that can let it auto-execute, and only when the tenant has opted into auto_quarantine_known
 # AND the sha256 matches a published signature. The assistant's only job is resolving WHICH file from the
