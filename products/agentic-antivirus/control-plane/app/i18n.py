@@ -76,3 +76,51 @@ _PH = __import__("re").compile(r"\{\s*([A-Za-z_][A-Za-z0-9_]*)")
 
 def placeholders(text: str) -> list[str]:
     return sorted(set(_PH.findall(text)))
+
+
+# A separate, deliberately-small catalogue for the backend's OWN generated text (the assistant's
+# rules-based fallback answer and help topics) -- NOT the shared/i18n/<locale>.json UI catalogue above,
+# which coverage()/the locale-catalogue API promise is 100% complete across all 100 locales (enforced by
+# test_locale_catalogue_coverage_and_fallback) and is populated through tools/i18n_translate.py's
+# real translation engines (Claude, m2m100, madlad, or a vendor's file). Adding keys there without
+# actually running that pipeline for all 100 locales would make that completeness claim false. This
+# catalogue makes no such claim: a key with no translation for a locale simply falls back to English
+# through the exact same fallback_chain, same as any other missing/partial locale would, and is meant
+# to be filled in over time the same way (a future tools/i18n_translate.py --catalogue assistant run,
+# or hand translation) without that being a blocking requirement for shipping a new backend message.
+ASSISTANT_MESSAGES_DIR = Path(os.getenv("AAV_ASSISTANT_MESSAGES_DIR",
+                                        Path(__file__).resolve().parents[2] / "shared" / "i18n" / "assistant"))
+
+
+def _load_assistant(locale: str) -> dict:
+    f = ASSISTANT_MESSAGES_DIR / f"{locale}.json"
+    if not f.exists():
+        return {}
+    return {k: v for k, v in json.loads(f.read_text(encoding="utf-8")).items() if isinstance(v, str) and v.strip()}
+
+
+def t(locale: str, key: str, **params) -> str:
+    """Look up key in the assistant message catalogue through locale's fallback_chain (exact locale,
+    then its base language if it has a region/script subtag, then FALLBACK) and substitute **params
+    with str.format_map. Used for the backend's own generated text (e.g. the assistant's rules-based
+    fallback answer, help topics) so it respects the caller's language the same way an LLM-generated
+    answer already does.
+
+    Returns the key itself, unresolved, if no locale in the chain has it (including FALLBACK) --
+    visibly wrong rather than silently blank, and never raises on a missing/extra placeholder (a
+    stale translation is a translation problem to fix in the catalogue, not a 500 for the caller)."""
+    for loc in fallback_chain(locale):
+        msgs = _load_assistant(loc)
+        if key in msgs:
+            try:
+                return msgs[key].format_map(_SafeDict(params))
+            except (ValueError, KeyError, IndexError):
+                continue   # malformed substitution in this locale's translation -- try the next one
+    return key
+
+
+class _SafeDict(dict):
+    """format_map() support that leaves an unknown {placeholder} as literal text instead of raising,
+    so a translation that's missing one of the caller's params degrades visibly, not with a 500."""
+    def __missing__(self, key):
+        return "{" + key + "}"
