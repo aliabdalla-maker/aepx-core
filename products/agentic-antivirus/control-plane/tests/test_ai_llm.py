@@ -263,32 +263,95 @@ def test_assistant_without_actions_propose_permission_never_acts(incident, invit
     assert not any(j["action_type"] == "run_scan" for j in jobs)
 
 
-def test_assistant_cannot_be_talked_into_an_approval_tier_action(incident, admin_sql):
-    """Even if a model's JSON reply asks for isolate_device, the assistant ignores it: only the small
-    allow-listed S0 set (run_scan, collect_metadata) can ever come out of chat -- an approval-tier action
-    can only still be filed by the ordinary POST /v1/actions flow, where it stays a pending proposal."""
+def test_assistant_cannot_be_talked_into_an_unlisted_approval_tier_action(incident, admin_sql):
+    """Even if a model's JSON reply asks for suspend_account, the assistant ignores it: only the small
+    explicitly allow-listed set (run_scan, collect_metadata, quarantine_file, isolate_device) can ever
+    come out of chat -- any other approval-tier action can only still be filed by the ordinary
+    POST /v1/actions flow, where it stays a pending proposal."""
     admin, analyst, dev, iid = incident
     seen = {}
 
     def handler(request):
         seen["body"] = json.loads(request.content)
-        reply = {"answer": "isolating now", "citations": [],
-                 "action": {"action_type": "isolate_device", "targets": [dev["device_id"]],
-                            "params": {"expires_minutes": 60}, "reason": "chat request"}}
+        reply = {"answer": "suspending now", "citations": [],
+                 "action": {"action_type": "suspend_account", "targets": [dev["device_id"]],
+                            "params": {"integration_id": "whatever"}, "reason": "chat request"}}
         import httpx as _httpx
         return _httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
                                           "usage": {"input_tokens": 10, "output_tokens": 10}})
     llm.configure(api_key="test-key")
     llm.set_transport("anthropic", httpx.MockTransport(handler))
     try:
+        out = admin.post("/v1/assistant/ask", json={"question": "suspend this account right now"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"] is None     # suspend_account is not in the assistant's allow-list: silently dropped
+    rows = admin_sql("SELECT * FROM aav.action_requests WHERE action_type = 'suspend_account' AND tenant_id = %s",
+                     admin.tenant_id)
+    assert len(rows) == 0            # and nothing was filed for this tenant, pending or otherwise
+
+
+# isolate_device is catalogued plain "approval": decide() has no auto or admin-self path for it, so no
+# matter who asks or how, the result is always a pending action_request awaiting a human's own approval
+# click -- the assistant can request it the same way it can request run_scan, but it can never cause it
+# to actually isolate anything.
+
+def test_assistant_isolate_device_files_a_pending_approval_from_plain_language(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")   # rules fallback only -- no model in the loop at all
+    out = admin.post("/v1/assistant/ask", json={"question": "please isolate the device on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "isolate_device"
+    assert out["action"]["status"] == "proposed"           # approval-tier: never auto-approved
+    assert "dispatch" not in out["action"]
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "isolate_device"]
+    assert match and match[0]["params"]["expires_minutes"] == 60   # sane default, no duration named
+
+
+def test_assistant_isolate_device_parses_a_named_duration(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask",
+                     json={"question": "please isolate the device on ai-ws-1 for 2 hours"}).json()
+    assert out["action"]["status"] == "proposed"
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "isolate_device"][0]
+    assert match["params"]["expires_minutes"] == 120
+
+
+def test_assistant_isolate_device_needs_a_device(incident):
+    admin = incident[0]
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please isolate the device"}).json()
+    assert out["action"]["status"] == "needs_target"
+
+
+def test_assistant_isolate_device_via_model_still_only_files_a_pending_approval(incident):
+    """A model can ask for isolate_device same as run_scan or quarantine_file, but unlike those two,
+    this one can never come back "approved" or dispatched -- decide()'s "approval" branch has no auto
+    or admin-self path for a plain-approval-tier action type."""
+    admin, analyst, dev, iid = incident
+
+    def handler(request):
+        reply = {"answer": "I've filed a request to isolate this device; it needs your approval.",
+                 "citations": [], "action": {"action_type": "isolate_device", "targets": [dev["device_id"]],
+                            "params": {"expires_minutes": 30}, "reason": "chat request"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key", cap=10.0, tenant_cap=5.0)
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
         out = admin.post("/v1/assistant/ask", json={"question": "isolate this device right now"}).json()
     finally:
         llm.configure()
         llm.set_transport("anthropic", None)
-    assert out["action"] is None     # isolate_device is not in the assistant's allow-list: silently dropped
-    rows = admin_sql("SELECT * FROM aav.action_requests WHERE action_type = 'isolate_device' AND tenant_id = %s",
-                     admin.tenant_id)
-    assert len(rows) == 0            # and nothing was filed for this tenant, pending or otherwise
+    assert out["action"]["attempted"] == "isolate_device"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "isolate_device"][0]
+    assert match["params"]["expires_minutes"] == 30
 
 
 def test_assistant_reports_unknown_device_instead_of_guessing(incident):
@@ -297,3 +360,126 @@ def test_assistant_reports_unknown_device_instead_of_guessing(incident):
     out = admin.post("/v1/assistant/ask", json={"question": "run a quick scan on totally-unknown-host-xyz"}).json()
     assert out["action"]["status"] == "not_found"
     assert "totally-unknown-host-xyz" in out["action"]["message"]
+
+
+# terminate_process and release_isolation: same "approval" tier and same device-targeting as
+# isolate_device -- decide() has no auto or admin-self path for either, so both always just file a
+# pending request.
+
+def test_assistant_terminate_process_files_a_pending_approval_from_plain_language(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please terminate process 4242 on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "terminate_process"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "terminate_process"]
+    assert match and match[0]["params"]["pid"] == 4242
+
+
+def test_assistant_release_isolation_files_a_pending_approval_from_plain_language(incident):
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please release isolation on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "release_isolation"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+
+
+def test_assistant_rollback_update_via_model_still_only_files_a_pending_approval(incident):
+    """rollback_update has no rules-based phrasing (it needs kind + version), so it is only ever
+    reachable through the LLM path -- still just a pending approval, same as every other file-only
+    action type."""
+    admin, analyst, dev, iid = incident
+
+    def handler(request):
+        reply = {"answer": "filing a rollback request", "citations": [],
+                 "action": {"action_type": "rollback_update", "targets": [dev["device_id"]],
+                            "params": {"kind": "detections", "version": "2026.11.01"}, "reason": "chat request"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key", cap=10.0, tenant_cap=5.0)
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
+        out = admin.post("/v1/assistant/ask", json={"question": "roll back the detections update"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"]["attempted"] == "rollback_update"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+
+
+def test_assistant_status_summary_reports_pending_approvals_and_quarantines(incident):
+    """A read-only tenant posture summary: never an action, works even with the LLM off."""
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    # file one isolate_device request so pending_approvals is non-zero and verifiable
+    admin.post("/v1/assistant/ask", json={"question": "please isolate the device on ai-ws-1"})
+    out = admin.post("/v1/assistant/ask", json={"question": "give me a status summary"}).json()
+    assert out["action"] is None   # a status question never triggers an action
+    assert "Pending approvals: 1" in out["answer"]
+    assert "Active quarantines: 0" in out["answer"]
+
+
+# quarantine_file is catalogued "auto_if_known_malware": decide() itself (not chat, not a model) is the
+# only thing that can let it auto-execute, and only when the tenant has opted into auto_quarantine_known
+# AND the sha256 matches a published signature. The assistant's only job is resolving WHICH file from the
+# device's own recorded detection -- never from chat text -- then filing the exact same proposal any other
+# caller would file.
+
+def test_assistant_quarantine_resolves_file_from_the_devices_own_detection(incident):
+    admin, analyst, dev, iid = incident   # the incident fixture already recorded one detection on ai-ws-1
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "quarantine_file"
+    # no auto_quarantine_known policy and no published signature for this hash in the test tenant,
+    # so this safely degrades to an ordinary pending approval -- never auto-executes on say-so alone.
+    assert out["action"]["status"] == "proposed"
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "quarantine_file"]
+    assert match and match[0]["params"]["sha256"] == "ab" * 32 and match[0]["params"]["path"].endswith("x.exe")
+
+
+def test_assistant_quarantine_ignores_a_model_supplied_path_and_hash(incident):
+    """Even if a model's JSON reply tries to hand the assistant an invented path/sha256, those are
+    discarded entirely -- the real detection on the device is used instead."""
+    admin, analyst, dev, iid = incident
+
+    def handler(request):
+        reply = {"answer": "quarantining now", "citations": [],
+                 "action": {"action_type": "quarantine_file", "targets": [dev["device_id"]],
+                            "params": {"path": "C:/not/real.exe", "sha256": "ff" * 32}, "reason": "chat request"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": json.dumps(reply)}],
+                                         "usage": {"input_tokens": 10, "output_tokens": 10}})
+    llm.configure(api_key="test-key", cap=10.0, tenant_cap=5.0)   # default platform cap is 0: must raise it to spend
+    llm.set_transport("anthropic", httpx.MockTransport(handler))
+    try:
+        out = admin.post("/v1/assistant/ask", json={"question": "quarantine this file now"}).json()
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)
+    assert out["action"]["attempted"] == "quarantine_file"
+    rows = admin.get("/v1/actions?status=proposed").json()
+    match = [r for r in rows if r["action_type"] == "quarantine_file"][0]
+    assert match["params"]["sha256"] == "ab" * 32   # the device's real detection, not the model's invention
+    assert match["params"]["path"] != "C:/not/real.exe"
+
+
+
+def test_assistant_quarantine_reports_no_detection_instead_of_guessing(incident, enrol):
+    admin, analyst, dev, iid = incident
+    enrol(admin, "ai-ws-clean")   # a device with no recorded detections at all
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "quarantine the file on ai-ws-clean"}).json()
+    assert out["action"]["status"] == "not_found"
+
+
+def test_assistant_quarantine_needs_exactly_one_device(incident):
+    admin = incident[0]
+    llm.configure(api_key="", ollama_url="")
+    # the rules fallback only ever extracts zero or one device ref from plain text, so this exercises
+    # the same "needs_target" guard the handler falls back to for a multi-device request.
+    out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file"}).json()
+    assert out["action"]["status"] == "needs_target"
