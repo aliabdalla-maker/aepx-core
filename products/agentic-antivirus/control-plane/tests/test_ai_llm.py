@@ -387,6 +387,21 @@ def test_assistant_release_isolation_files_a_pending_approval_from_plain_languag
     assert "dispatch" not in out["action"]
 
 
+def test_assistant_un_isolate_phrasing_is_not_shadowed_by_the_isolate_regex(incident):
+    """Regression test: a bare "\\bisolate" regex matches inside "un-isolate" too, because a hyphen is
+    a non-word character and \\b falls right between "-" and "i". If the isolate_device phrasing were
+    checked before the release/un-isolate phrasing, "un-isolate the device on ai-ws-1" would be
+    mis-parsed as a request to ISOLATE the device -- the exact opposite of what was asked, for a chat
+    phrase whose whole job is reversing an isolation. _rules_assistant_action checks
+    _RELEASE_ISOLATION_RE first specifically to avoid this."""
+    admin, analyst, dev, iid = incident
+    llm.configure(api_key="", ollama_url="")
+    out = admin.post("/v1/assistant/ask", json={"question": "please un-isolate the device on ai-ws-1"}).json()
+    assert out["action"]["attempted"] == "release_isolation"
+    assert out["action"]["status"] == "proposed"
+    assert "dispatch" not in out["action"]
+
+
 def test_assistant_rollback_update_via_model_still_only_files_a_pending_approval(incident):
     """rollback_update has no rules-based phrasing (it needs kind + version), so it is only ever
     reachable through the LLM path -- still just a pending approval, same as every other file-only
