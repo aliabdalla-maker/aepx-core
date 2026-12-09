@@ -95,14 +95,14 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: OctopusDeploy/create-release-action@8c532ccb330c3964ea8729c35e4e232c46d1f77f #v4.2.7
+        uses: OctopusDeploy/create-release-action@a2ba5ed9a6b641a537ab3f3ff83a82f38a6088d5 #v4.2.8
         with:
           project: '${{ env.OCTOPUS_PROJECT }}'
           space: '${{ env.OCTOPUS_SPACE }}'
           packages: '*:${{ needs.build.outputs.image_tag }}'
 
       - name: Deploy Release
-        uses: OctopusDeploy/deploy-release-action@18537a27317fbfabc10609a34e8452184da68dd0 #v4.2.8
+        uses: OctopusDeploy/deploy-release-action@b34b340ad7d2260926ed6c6cbe37cb7f24c02fda #v4.2.9
         with:
           project: '${{ env.OCTOPUS_PROJECT }}'
           space: '${{ env.OCTOPUS_SPACE }}'
