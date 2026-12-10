@@ -40,9 +40,7 @@ class AdPolicyTest {
             AdsConfigParser.parse(shipped.replace("ca-app-pub-2980680946304710/9211050578", "ca-app-pub-1111111111111111/9211050578"))
         }
         assertThrows(IllegalArgumentException::class.java) {
-            AdsConfigParser.parse(shipped.replace(
-                "\"id\": \"ca-app-pub-2980680946304710/1715703938\", \"format\": \"interstitial\", \"placement\": \"session_end_interstitial\"",
-                "\"id\": \"ca-app-pub-2980680946304710/1715703938\", \"format\": \"banner\", \"placement\": \"session_end_interstitial\""))
+            AdsConfigParser.parse(shipped.replace("\"format\": \"interstitial\"", "\"format\": \"banner\""))
         }
     }
 
