@@ -43,14 +43,12 @@ export function I18nProvider({ children, fetchMessages }: { children: ReactNode;
   const [machine, setMachine] = useState(0);
 
   useEffect(() => {
+    // Default language is English for every new visitor, regardless of the browser's own language
+    // setting. The console no longer auto-switches based on navigator.language; it only restores a
+    // locale the person explicitly chose before (saved to localStorage by setLocale, below).
     try {
       const saved = window.localStorage.getItem(KEY);
       if (saved && (LOCALES as readonly string[]).includes(saved)) setLocaleState(saved);
-      else {
-        const nav = navigator.language;
-        const match = LOCALES.find((l) => l === nav) ?? LOCALES.find((l) => l === nav.split("-")[0]);
-        if (match) setLocaleState(match);
-      }
     } catch { /* storage unavailable */ }
   }, []);
 
