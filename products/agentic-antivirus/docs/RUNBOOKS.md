@@ -154,8 +154,12 @@ The console shows "Continue with Google" when the control plane has a Google OAu
 email address, so these accounts need no verification email; a first sign-in creates the account and organisation.
 
 1. Google Cloud console > APIs & Services > Credentials > Create credentials > OAuth client ID > Web application.
-2. Authorised JavaScript origins: `https://api.softwareequality.com`. No redirect URI and no client secret are used:
-   the console receives a Google ID token and the control plane checks its signature, audience and issuer.
+2. Authorised JavaScript origins: `https://api.softwareequality.com`. The console uses Google Identity Services'
+   redirect mode (`ux_mode: "redirect"`), which requires the exact callback URL to also be registered as an
+   Authorized redirect URI on the same OAuth client — it is not optional, and this client is shared with other
+   Equality Software apps, so add this app's own callback alongside theirs rather than replacing them:
+   `https://api.softwareequality.com/apps/agentic-antivirus/api/v1/auth/oidc/callback`. No client secret is used:
+   the console receives a Google ID token there and the control plane checks its signature, audience and issuer.
 3. Add to `/etc/aav/aav.env`, then rerun `deploy/cohost-install.sh`:
 
 ```
