@@ -6,7 +6,7 @@ plugins {
 // Debug builds always use Google's published sample app ID; release uses the live ID chosen by
 // aav.admobAppId (one of the two supplied app IDs; confirm which is linked to this package in AdMob).
 val testAdMobAppId = "ca-app-pub-3940256099942544~3347511713"
-val liveAdMobAppId = providers.gradleProperty("aav.admobAppId").orNull ?: "ca-app-pub-2980680946304710~3427805116"
+val liveAdMobAppId = providers.gradleProperty("aav.admobAppId").orNull ?: "ca-app-pub-2980680946304710~7542745688"
 
 fun env(name: String): String? = providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
 fun quoted(v: String) = "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
