@@ -410,7 +410,7 @@ jobs:
       - name: Post-deploy smoke test (RA-03, RA-11, FN-06)
         run: |
           V=$(python3 -c "import json;print(json.load(open('$P/clients/desktop/package.json'))['version'])")
-          python3 $P/tools/smoke_release.py --version "$V" --build "${{ inputs.deploy_sha }}" --evidence smoke.json
+          python3 $P/tools/smoke_release.py --version "$V" --build "${{ inputs.deploy_sha }}" --expect-google-client-id "${{ vars.AAV_OIDC_CLIENT_ID }}" --evidence smoke.json
       - name: Record the approval (RA-10)
         if: always()
         run: |
