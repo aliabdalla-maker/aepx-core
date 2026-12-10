@@ -3,10 +3,35 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 
 def _int(name: str, default: int) -> int:
     return int(os.getenv(name, str(default)))
+
+
+def public_base_url_problem(url: str) -> str:
+    """Why `url` cannot carry an emailed link back to this console, or "" when it is sound.
+
+    Verification, reset and invitation links are all built from AAV_PUBLIC_BASE_URL. Behind the
+    shared reverse proxy the console answers on 443 under /apps/agentic-antivirus and never on a
+    container's own port, so a base URL that pins a port (or drops TLS) mails out a link that
+    nobody outside the VM can open. That shipped once and the mail still queued, which made it
+    look like delivery had failed; callers now refuse to queue a link they know is unreachable.
+    Localhost keeps its port and plain http, so development and the test suite are unaffected.
+    """
+    parsed = urlparse(url)
+    if not parsed.hostname:
+        return "has no host"
+    if url.endswith("/"):
+        return "ends in a slash, which doubles the separator in every link built from it"
+    if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+        return ""
+    if parsed.scheme != "https":
+        return f"must use https away from localhost, got {parsed.scheme or 'no scheme'!r}"
+    if parsed.port is not None:
+        return f"must not pin port {parsed.port}: the console is published on 443"
+    return ""
 
 
 @dataclass(frozen=True)
