@@ -16,31 +16,33 @@ import java.io.File
 class AdPolicyTest {
     private val shipped = File("../../../monetization/ads-config.json").readText()
 
-    @Test fun shippedConfigHasBothAppsAndAllElevenUnitsAndServesNothingUntilFormatsAreSet() {
+    @Test fun shippedConfigHasBothAppsAndAllFourteenUnitsAndServesNothingInReleaseUntilEnabled() {
         val cfg = AdsConfigParser.parse(shipped)
-        assertEquals(listOf("ca-app-pub-2980680946304710~3427805116", "ca-app-pub-2980680946304710~2617421798"), cfg.appIds)
-        assertEquals(11, cfg.units.size)
+        assertEquals(listOf("ca-app-pub-2980680946304710~7542745688", "ca-app-pub-2980680946304710~2617421798"), cfg.appIds)
+        assertEquals(14, cfg.units.size)
         val release = AdUnitRegistry(cfg, debug = false)
         Placement.entries.forEach { assertNull(release.unitFor(it)) }
     }
 
-    @Test fun configuredUnitServesOnlyItsPlacementAndDebugUsesTestIds() {
-        val json = shipped.replace("\"id\": \"ca-app-pub-2980680946304710/6357220784\", \"format\": null, \"placement\": null",
-            "\"id\": \"ca-app-pub-2980680946304710/6357220784\", \"format\": \"banner\", \"placement\": \"dashboard_banner\"")
-            .replace("\"enabled\": false,\n    \"apps\"", "\"enabled\": true,\n    \"apps\"")
-        val cfg = AdsConfigParser.parse(json)
-        assertEquals("ca-app-pub-2980680946304710/6357220784", AdUnitRegistry(cfg, false).unitFor(Placement.DASHBOARD_BANNER))
-        assertEquals(TestUnits.forFormat(AdFormat.BANNER), AdUnitRegistry(cfg, true).unitFor(Placement.DASHBOARD_BANNER))
-        assertNull(AdUnitRegistry(cfg, false).unitFor(Placement.HELP_BANNER))
+    @Test fun configuredUnitsServeTheirPlacementOnceEnabledAndDebugUsesTestIds() {
+        val enabledJson = shipped.replace("\"enabled\": false,\n    \"apps\"", "\"enabled\": true,\n    \"apps\"")
+        val cfg = AdsConfigParser.parse(enabledJson)
+        val release = AdUnitRegistry(cfg, debug = false)
+        val debugReg = AdUnitRegistry(cfg, debug = true)
+        assertEquals("ca-app-pub-2980680946304710/5875934086", release.unitFor(Placement.DASHBOARD_BANNER))
+        assertEquals(TestUnits.forFormat(AdFormat.BANNER), debugReg.unitFor(Placement.DASHBOARD_BANNER))
+        assertEquals("ca-app-pub-2980680946304710/1715703938", release.unitFor(Placement.SESSION_END_INTERSTITIAL))
+        assertEquals(TestUnits.forFormat(AdFormat.INTERSTITIAL), debugReg.unitFor(Placement.SESSION_END_INTERSTITIAL))
     }
 
     @Test fun wrongPublisherOrFormatFailsClosed() {
         assertThrows(IllegalArgumentException::class.java) {
-            AdsConfigParser.parse(shipped.replace("ca-app-pub-2980680946304710/2665387781", "ca-app-pub-1111111111111111/2665387781"))
+            AdsConfigParser.parse(shipped.replace("ca-app-pub-2980680946304710/9211050578", "ca-app-pub-1111111111111111/9211050578"))
         }
         assertThrows(IllegalArgumentException::class.java) {
-            AdsConfigParser.parse(shipped.replace("\"id\": \"ca-app-pub-2980680946304710/7811958596\", \"format\": null, \"placement\": null",
-                "\"id\": \"ca-app-pub-2980680946304710/7811958596\", \"format\": \"interstitial\", \"placement\": \"dashboard_banner\""))
+            AdsConfigParser.parse(shipped.replace(
+                "\"id\": \"ca-app-pub-2980680946304710/1715703938\", \"format\": \"interstitial\", \"placement\": \"session_end_interstitial\"",
+                "\"id\": \"ca-app-pub-2980680946304710/1715703938\", \"format\": \"banner\", \"placement\": \"session_end_interstitial\""))
         }
     }
 
