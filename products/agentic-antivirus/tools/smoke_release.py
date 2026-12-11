@@ -71,6 +71,22 @@ def check_api(run: Run, api: str, version: str, build: str | None) -> None:
     run.check("protected route needs auth", code == 401, f"HTTP {code}")
 
 
+def check_sign_in(run: Run, api: str, expect_client_id: str) -> None:
+    """Sign in with Google must offer this app's own OAuth client, not a neighbour's.
+
+    Agentic Antivirus shares a VM and a Google Cloud project with another product, and it once
+    shipped serving that product's client id: the button worked, but it sent people through the
+    other app's consent screen. Nothing downstream could tell, so the deploy looked clean.
+    """
+    code, body = fetch(f"{api}/v1/auth/providers")
+    providers = json.loads(body) if code == 200 and body.startswith(b"{") else {}
+    run.check("auth providers reachable", code == 200, f"HTTP {code}")
+    served = ((providers.get("google") or {}).get("client_id")) or ""
+    run.check("google sign-in offered", bool(served), "no client id served")
+    run.check("google client id is this app's own", served == expect_client_id,
+              f"serving {served!r}, expected {expect_client_id!r}")
+
+
 def check_release(run: Run, tag: str, sample: int, all_assets: bool) -> None:
     code, body = fetch(f"https://api.github.com/repos/{REPO}/releases/tags/{tag}")
     if not run.check("release exists", code == 200, f"{tag} HTTP {code}"):
@@ -105,11 +121,15 @@ def main() -> int:
     ap.add_argument("--sample", type=int, default=4)
     ap.add_argument("--all-assets", action="store_true")
     ap.add_argument("--skip-api", action="store_true")
+    ap.add_argument("--expect-google-client-id", default="",
+                    help="fail if Sign in with Google does not offer exactly this OAuth client id")
     ap.add_argument("--evidence")
     a = ap.parse_args()
     run = Run()
     if not a.skip_api:
         check_api(run, a.api.rstrip("/"), a.version, a.build)
+        if a.expect_google_client_id:
+            check_sign_in(run, a.api.rstrip("/"), a.expect_google_client_id)
     if a.tag:
         check_release(run, a.tag, a.sample, a.all_assets)
     record = {"tool": "tools/smoke_release.py", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

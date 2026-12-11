@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 
 from app import audit, crypto, db, mailer
-from app.config import settings
+from app.config import public_base_url_problem, settings
 from app.deps import Principal, current_user, need
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
@@ -83,6 +83,9 @@ def _issue_token(cur, user_id, kind: str, hours: int) -> str:
 
 
 def _queue_mail(cur, to: str, template: str, token: str) -> None:
+    problem = public_base_url_problem(settings.public_base_url)
+    if problem:
+        raise HTTPException(500, f"cannot send a usable {template} link: AAV_PUBLIC_BASE_URL {problem}")
     cur.execute("INSERT INTO aav.outbound_mail (to_email, template, payload) VALUES (%s, %s, %s)",
                 (to, template, json.dumps({"link": f"{settings.public_base_url}/{template}?token={token}"})))
 
