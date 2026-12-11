@@ -381,7 +381,7 @@ jobs:
           test -n "$HOST" && test -n "$KEY" && test -n "$SSH_USER" || { echo "OCI_HOST / OCI_USER / OCI_SSH_PRIVATE_KEY not configured; nothing deployed" >&2; exit 1; }
           echo "$KEY" > k && chmod 600 k
           mkdir -p ~/.ssh && ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${{ inputs.deploy_sha }} && CID=${{ vars.AAV_OIDC_CLIENT_ID }}; if [ -n \"$CID\" ]; then sudo sed -i '/^AAV_OIDC_CLIENT_ID=/d' /etc/aav/aav-staging.env && echo AAV_OIDC_CLIENT_ID=$CID | sudo tee -a /etc/aav/aav-staging.env >/dev/null; fi; products/agentic-antivirus/deploy/deploy.sh ${{ inputs.deploy_sha }} staging && (products/agentic-antivirus/deploy/staging-seed.sh || echo 'seed skipped (already seeded)')"
+          ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${{ inputs.deploy_sha }} && CID=${{ vars.AAV_OIDC_CLIENT_ID }}; echo \"AAV_OIDC_CLIENT_ID input: ${CID:+configured (${#CID} chars)}${CID:-EMPTY}\"; if [ -n \"$CID\" ]; then (sudo sed -i '/^AAV_OIDC_CLIENT_ID=/d' /etc/aav/aav-staging.env && echo AAV_OIDC_CLIENT_ID=$CID | sudo tee -a /etc/aav/aav-staging.env >/dev/null && echo 'AAV_OIDC_CLIENT_ID written to aav-staging.env') || { echo 'FAILED to write AAV_OIDC_CLIENT_ID to aav-staging.env' >&2; exit 1; }; fi; products/agentic-antivirus/deploy/deploy.sh ${{ inputs.deploy_sha }} staging && (products/agentic-antivirus/deploy/staging-seed.sh || echo 'seed skipped (already seeded)')"
           echo "Staging verified: \`${{ inputs.deploy_sha }}\` may now be deployed to production" >> "$GITHUB_STEP_SUMMARY"
 
   deploy-production:
@@ -406,7 +406,7 @@ jobs:
           test -n "$HOST" && test -n "$KEY" && test -n "$SSH_USER" || { echo "OCI_HOST / OCI_USER / OCI_SSH_PRIVATE_KEY not configured; nothing deployed" >&2; exit 1; }
           echo "$KEY" > k && chmod 600 k
           mkdir -p ~/.ssh && ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${{ inputs.deploy_sha }} && CID=${{ vars.AAV_OIDC_CLIENT_ID }}; if [ -n \"$CID\" ]; then sudo sed -i '/^AAV_OIDC_CLIENT_ID=/d' /etc/aav/aav.env && echo AAV_OIDC_CLIENT_ID=$CID | sudo tee -a /etc/aav/aav.env >/dev/null; fi; products/agentic-antivirus/deploy/deploy.sh ${{ inputs.deploy_sha }} production"
+          ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${{ inputs.deploy_sha }} && CID=${{ vars.AAV_OIDC_CLIENT_ID }}; echo \"AAV_OIDC_CLIENT_ID input: ${CID:+configured (${#CID} chars)}${CID:-EMPTY}\"; if [ -n \"$CID\" ]; then (sudo sed -i '/^AAV_OIDC_CLIENT_ID=/d' /etc/aav/aav.env && echo AAV_OIDC_CLIENT_ID=$CID | sudo tee -a /etc/aav/aav.env >/dev/null && echo 'AAV_OIDC_CLIENT_ID written to aav.env') || { echo 'FAILED to write AAV_OIDC_CLIENT_ID to aav.env' >&2; exit 1; }; fi; products/agentic-antivirus/deploy/deploy.sh ${{ inputs.deploy_sha }} production"
       - name: Post-deploy smoke test (RA-03, RA-11, FN-06)
         run: |
           V=$(python3 -c "import json;print(json.load(open('$P/clients/desktop/package.json'))['version'])")
