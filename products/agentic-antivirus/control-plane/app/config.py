@@ -54,6 +54,11 @@ class Settings:
     oidc_client_id: str = field(default_factory=lambda: os.getenv("AAV_OIDC_CLIENT_ID", ""))
     oidc_jwks_url: str = field(default_factory=lambda: os.getenv("AAV_OIDC_JWKS_URL", ""))
     allow_open_registration: bool = field(default_factory=lambda: os.getenv("AAV_OPEN_REGISTRATION", "true") == "true")
+    # Guardrail additions on top of the existing per-account lockout (MAX_FAILED/LOCK_MINUTES in auth.py):
+    # a sliding-window rate limit applied per client IP and, separately, per target account/email.
+    rate_limit_window_s: int = field(default_factory=lambda: _int("AAV_RATE_LIMIT_WINDOW_S", 300))
+    rate_limit_max_per_ip: int = field(default_factory=lambda: _int("AAV_RATE_LIMIT_MAX_PER_IP", 20))
+    rate_limit_max_per_key: int = field(default_factory=lambda: _int("AAV_RATE_LIMIT_MAX_PER_KEY", 8))
     egress_allowlist: tuple = field(default_factory=lambda: tuple(
         d.strip().lower() for d in os.getenv("AAV_EGRESS_ALLOWLIST", "").split(",") if d.strip()))
     # Outbound mail (verification, password reset, invitations). Empty host = delivery off; mail stays queued.

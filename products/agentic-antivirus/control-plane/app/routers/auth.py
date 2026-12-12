@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
 import jwt
-from fastapi import APIRouter, Cookie, Depends, Form, Header, HTTPException
+from fastapi import APIRouter, Cookie, Depends, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 
@@ -19,6 +21,53 @@ router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
 MAX_FAILED = 5
 LOCK_MINUTES = 15
+
+# --- Guardrail additions: per-IP/per-account rate limiting + a password-strength check beyond length.
+# The rate limiter is an in-process sliding window: adequate for AAV's single backend instance; if this
+# ever runs behind multiple replicas it needs a shared store (e.g. the existing Postgres) instead.
+_rate_buckets: dict[str, deque] = defaultdict(deque)
+
+_COMMON_PASSWORDS = {
+    "password123", "password1234", "letmeinletmein", "qwertyuiop12", "123456789012",
+    "iloveyouiloveyou", "administrator1", "changeme12345", "welcometotheteam",
+}
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limit(key: str, max_hits: int, window_s: int) -> None:
+    now = time.monotonic()
+    bucket = _rate_buckets[key]
+    while bucket and now - bucket[0] > window_s:
+        bucket.popleft()
+    if len(bucket) >= max_hits:
+        raise HTTPException(429, "too many requests, try again later")
+    bucket.append(now)
+
+
+def _password_strength_problem(password: str, email: str) -> str:
+    """Why `password` is too weak to accept, or "" when it is sound. Length is already enforced by the
+    Pydantic field (12-256 chars); this adds the checks length alone misses."""
+    local = email.split("@", 1)[0].lower()
+    lowered = password.lower()
+    if lowered in _COMMON_PASSWORDS or lowered.replace(" ", "") in _COMMON_PASSWORDS:
+        return "is one of the most common leaked passwords"
+    if local and len(local) >= 4 and local in lowered:
+        return "must not contain your email address"
+    if password.isdigit():
+        return "must not be all digits"
+    classes = sum([any(c.islower() for c in password), any(c.isupper() for c in password),
+                   any(c.isdigit() for c in password), any(not c.isalnum() for c in password)])
+    if classes < 2:
+        return "must mix at least two of: lowercase, uppercase, digits, symbols"
+    if len(set(password)) < 5:
+        return "has too few distinct characters"
+    return ""
 
 
 class RegisterIn(BaseModel):
@@ -108,9 +157,13 @@ def _new_session(cur, user_id) -> dict:
 
 
 @router.post("/register", status_code=201)
-def register(body: RegisterIn):
+def register(body: RegisterIn, request: Request):
     if not settings.allow_open_registration:
         raise HTTPException(403, "registration is by invitation only")
+    _rate_limit(f"register:ip:{_client_ip(request)}", settings.rate_limit_max_per_ip, settings.rate_limit_window_s)
+    problem = _password_strength_problem(body.password, body.email.lower())
+    if problem:
+        raise HTTPException(422, f"password {problem}")
     with db.global_tx() as cur:
         cur.execute("SELECT 1 FROM aav.users WHERE email = %s", (body.email.lower(),))
         if cur.fetchone():
@@ -141,7 +194,8 @@ def verify_email(body: TokenIn):
 
 
 @router.post("/resend-verification")
-def resend_verification(body: EmailIn):
+def resend_verification(body: EmailIn, request: Request):
+    _rate_limit(f"resend-verification:ip:{_client_ip(request)}", settings.rate_limit_max_per_ip, settings.rate_limit_window_s)
     with db.global_tx() as cur:
         cur.execute("SELECT id FROM aav.users WHERE email = %s AND NOT email_verified AND deleted_at IS NULL",
                     (body.email.lower(),))
@@ -157,7 +211,9 @@ def resend_verification(body: EmailIn):
 
 
 @router.post("/login")
-def login(body: LoginIn):
+def login(body: LoginIn, request: Request):
+    _rate_limit(f"login:ip:{_client_ip(request)}", settings.rate_limit_max_per_ip, settings.rate_limit_window_s)
+    _rate_limit(f"login:acct:{body.email.lower()}", settings.rate_limit_max_per_key, settings.rate_limit_window_s)
     with db.global_tx() as cur:
         cur.execute("SELECT id, password_hash, failed_logins, locked_until FROM aav.users "
                     "WHERE email = %s AND deleted_at IS NULL FOR UPDATE", (body.email.lower(),))
@@ -293,8 +349,33 @@ def logout(authorization: str | None = Header(default=None)):
     return {"logged_out": bool(row)}
 
 
+@router.get("/sessions")
+def list_sessions(p: Principal = Depends(current_user)):
+    """Active (unrevoked, unexpired) sessions for the signed-in account, newest first."""
+    with db.global_tx() as cur:
+        cur.execute("SELECT id, created_at, expires_at FROM aav.sessions "
+                    "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now() "
+                    "ORDER BY created_at DESC", (p.user_id,))
+        rows = cur.fetchall()
+    return {"sessions": [{"id": str(r["id"]), "created_at": r["created_at"].isoformat(),
+                          "expires_at": r["expires_at"].isoformat()} for r in rows]}
+
+
+@router.post("/sessions/revoke-all")
+def revoke_all_sessions(p: Principal = Depends(current_user)):
+    """Sign the account out everywhere -- every active session is revoked, including the one used here."""
+    with db.global_tx() as cur:
+        cur.execute("UPDATE aav.sessions SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL",
+                    (p.user_id,))
+        n = cur.rowcount
+        audit.record(cur, tenant_id=None, actor=p.actor, action="auth.sessions_revoke_all", detail={"count": n})
+    return {"revoked": n}
+
+
 @router.post("/password-reset/request")
-def reset_request(body: EmailIn):
+def reset_request(body: EmailIn, request: Request):
+    _rate_limit(f"reset-request:ip:{_client_ip(request)}", settings.rate_limit_max_per_ip, settings.rate_limit_window_s)
+    _rate_limit(f"reset-request:acct:{body.email.lower()}", settings.rate_limit_max_per_key, settings.rate_limit_window_s)
     with db.global_tx() as cur:
         cur.execute("SELECT id FROM aav.users WHERE email = %s AND deleted_at IS NULL", (body.email.lower(),))
         row = cur.fetchone()
@@ -308,6 +389,11 @@ def reset_request(body: EmailIn):
 def reset_confirm(body: ResetIn):
     with db.global_tx() as cur:
         uid = _consume(cur, body.token, "password_reset")
+        cur.execute("SELECT email FROM aav.users WHERE id = %s", (uid,))
+        row = cur.fetchone()
+        problem = _password_strength_problem(body.new_password, row["email"] if row else "")
+        if problem:
+            raise HTTPException(422, f"password {problem}")
         cur.execute("UPDATE aav.users SET password_hash = %s, failed_logins = 0, locked_until = NULL WHERE id = %s",
                     (crypto.hash_password(body.new_password), uid))
         cur.execute("UPDATE aav.sessions SET revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL", (uid,))
@@ -388,6 +474,11 @@ def invite(body: InviteIn, p: Principal = Depends(need("users.manage"))):
 def accept_invite(body: AcceptInviteIn):
     with db.global_tx() as cur:
         uid = _consume(cur, body.token, "invite")
+        cur.execute("SELECT email FROM aav.users WHERE id = %s", (uid,))
+        row = cur.fetchone()
+        problem = _password_strength_problem(body.password, row["email"] if row else "")
+        if problem:
+            raise HTTPException(422, f"password {problem}")
         cur.execute("UPDATE aav.users SET password_hash = %s, email_verified = true, display_name = %s WHERE id = %s",
                     (crypto.hash_password(body.password), body.display_name, uid))
         sess = _new_session(cur, uid)
