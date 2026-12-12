@@ -84,10 +84,15 @@ if smoke; then
   log "deployed $SHA"
 else
   log "readiness/smoke failed; rolling back to ${PREV:-nothing}" >&2
-  log "last /api/ready response body (names which check failed):" >&2
-  $DC exec -T web wget -qO- http://127.0.0.1:8080/api/ready >&2 2>/dev/null || echo "  (ready endpoint unreachable)" >&2
+  log "last /api/ready response body (names which check failed; retrying a few times in case of a transient exec race):" >&2
+  for _ in 1 2 3; do
+    BODY=$($DC exec -T web wget -qO- http://127.0.0.1:8080/api/ready 2>/dev/null) && break
+    sleep 2
+  done
+  if [ -n "${BODY:-}" ]; then printf '%s\n' "$BODY" >&2; else echo "  (ready endpoint unreachable after 3 attempts)" >&2; fi
   echo >&2
-  $DC logs --tail 40 control-plane >&2 || true
+  log "control-plane log (startup/errors only -- the repetitive /ready access-log lines are filtered out below):" >&2
+  $DC logs --no-color --tail 300 control-plane 2>&1 | grep -Ev 'GET /ready|GET /health' >&2 || true
   if [ -n "$PREV" ]; then
     git -C ../../.. checkout -q "$PREV"
     (cd "$DEPLOY_DIR" && AAV_BUILD_SHA=${PREV:0:12} $DC up -d --build)
