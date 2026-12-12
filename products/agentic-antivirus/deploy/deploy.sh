@@ -84,16 +84,16 @@ if smoke; then
   log "deployed $SHA"
 else
   log "readiness/smoke failed; rolling back to ${PREV:-nothing}" >&2
-  log "last /api/ready response body (names which check failed; --content-on-error keeps the body even on the 503 wget would otherwise discard; retrying a few times in case of a transient exec race):" >&2
-  for _ in 1 2 3; do
-    BODY=$($DC exec -T web wget --content-on-error -qO- http://127.0.0.1:8080/api/ready 2>/dev/null) && break
-    [ -n "${BODY:-}" ] && break
-    sleep 2
-  done
-  if [ -n "${BODY:-}" ]; then printf '%s\n' "$BODY" >&2; else echo "  (ready endpoint unreachable after 3 attempts)" >&2; fi
+  log "diagnostic: raw wget against web's nginx proxy (127.0.0.1:8080/api/ready), stderr and HTTP status NOT suppressed this time -- two prior attempts to fetch just the body both silently reported 'unreachable' even after adding --content-on-error, so this round shows everything wget actually says:" >&2
+  $DC exec -T web sh -c 'wget -S -O- http://127.0.0.1:8080/api/ready; echo "wget exit=$?"' >&2 2>&1 || true
+  echo >&2
+  log "diagnostic: same probe sent straight to control-plane (127.0.0.1:8000/ready), bypassing the web container's nginx proxy entirely -- if this one succeeds but the web-side one above fails, the problem is nginx's proxy config/connectivity, not the app:" >&2
+  $DC exec -T control-plane sh -c 'wget -S -O- http://127.0.0.1:8000/ready; echo "wget exit=$?"' >&2 2>&1 || true
   echo >&2
   log "control-plane log (startup/errors only -- the repetitive /ready access-log lines are filtered out below):" >&2
   $DC logs --no-color --tail 300 control-plane 2>&1 | grep -Ev 'GET /ready|GET /health' >&2 || true
+  log "web (nginx) log, unfiltered, last 60 lines -- to see whether requests are even reaching nginx and what it does with them:" >&2
+  $DC logs --no-color --tail 60 web >&2 2>&1 || true
   if [ -n "$PREV" ]; then
     git -C ../../.. checkout -q "$PREV"
     (cd "$DEPLOY_DIR" && AAV_BUILD_SHA=${PREV:0:12} $DC up -d --build)
