@@ -1,0 +1,45 @@
+# Independent, continuous check that the public Agentic Antivirus URL is actually reaching Agentic
+# Antivirus and not falling through to whatever else shares the proxy (Business AI Manager's catch-all
+# on the same VM/Caddy instance). The regular CI/CD workflow only checks this at the moment of an AAV
+# deploy; if the shared Caddyfile is ever changed or regenerated afterwards by something outside this
+# repo (a Business AI Manager deploy, a manual edit, a failed `caddy reload`), nothing in this repo would
+# notice until the next AAV deploy or a user report. This workflow runs on its own schedule, independent
+# of deploys, so a broken route gets caught within minutes instead of silently persisting.
+name: agentic-antivirus-route-watch
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: agentic-antivirus-route-watch
+  cancel-in-progress: true
+jobs:
+  check-public-route:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm the public URL serves Agentic Antivirus, not a neighbour app
+        run: |
+          set -euo pipefail
+          URL=https://api.softwareequality.com/apps/agentic-antivirus
+          code=$(curl -fsS -o /tmp/login.html -w '%{http_code}' "$URL/login/" || echo "000")
+          if [ "$code" != "200" ]; then
+            echo "::error::$URL/login/ returned HTTP $code (expected 200)"
+            exit 1
+          fi
+          # A bare 200 is not enough: a neighbour app's SPA shell can return 200 for any unmatched
+          # path. Confirm this app's own bundle was actually served.
+          if ! grep -q 'agentic-antivirus/_next/' /tmp/login.html; then
+            echo "::error::$URL/login/ returned HTTP 200 but did not load Agentic Antivirus's own assets."
+            echo "::error::The shared proxy route may be pointing at the wrong app (e.g. Business AI Manager's catch-all)."
+            echo "First 500 bytes returned:"
+            head -c 500 /tmp/login.html
+            exit 1
+          fi
+          ready=$(curl -fsS "$URL/api/ready" || echo "")
+          if ! printf '%s' "$ready" | grep -q '"ready":true'; then
+            echo "::error::$URL/api/ready did not report ready:true: ${ready:-<unreachable>}"
+            exit 1
+          fi
+          echo "OK: $URL/ is serving Agentic Antivirus and is ready"
