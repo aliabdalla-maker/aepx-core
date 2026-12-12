@@ -84,6 +84,9 @@ if smoke; then
   log "deployed $SHA"
 else
   log "readiness/smoke failed; rolling back to ${PREV:-nothing}" >&2
+  log "last /api/ready response body (names which check failed):" >&2
+  $DC exec -T web wget -qO- http://127.0.0.1:8080/api/ready >&2 2>/dev/null || echo "  (ready endpoint unreachable)" >&2
+  echo >&2
   $DC logs --tail 40 control-plane >&2 || true
   if [ -n "$PREV" ]; then
     git -C ../../.. checkout -q "$PREV"
