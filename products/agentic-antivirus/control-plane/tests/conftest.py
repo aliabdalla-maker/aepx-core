@@ -42,6 +42,11 @@ os.environ["AAV_FILE_STORE_DIR"] = tempfile.mkdtemp(prefix="aav-files-")
 os.environ["AAV_MAX_UPLOAD_BYTES"] = str(2 * 1024 * 1024)
 os.environ["AAV_TENANT_QUOTA_BYTES"] = str(5 * 1024 * 1024)
 os.environ["AAV_EGRESS_ALLOWLIST"] = "example.com,localhost"
+# The new per-IP/per-account rate limiter in auth.py would otherwise trip during a full test run: every
+# test file's `new_account` fixture registers+logs in from the same TestClient "testclient" IP, and the
+# suite creates far more than a handful of accounts across all test files combined.
+os.environ["AAV_RATE_LIMIT_MAX_PER_IP"] = "100000"
+os.environ["AAV_RATE_LIMIT_MAX_PER_KEY"] = "100000"
 # Existing end-to-end tests exercise real response paths; harness tests set SIMULATION/OBSERVE per tenant.
 os.environ["AAV_HARNESS_DEFAULT_MODE"] = "respond"
 sys.path.insert(0, str(PRODUCT / "detection"))
