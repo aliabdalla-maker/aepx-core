@@ -87,8 +87,19 @@ else
   log "diagnostic: raw wget against web's nginx proxy (127.0.0.1:8080/api/ready), stderr and HTTP status NOT suppressed this time -- two prior attempts to fetch just the body both silently reported 'unreachable' even after adding --content-on-error, so this round shows everything wget actually says:" >&2
   $DC exec -T web sh -c 'wget -S -O- http://127.0.0.1:8080/api/ready; echo "wget exit=$?"' >&2 2>&1 || true
   echo >&2
-  log "diagnostic: same probe sent straight to control-plane (127.0.0.1:8000/ready), bypassing the web container's nginx proxy entirely -- if this one succeeds but the web-side one above fails, the problem is nginx's proxy config/connectivity, not the app:" >&2
-  $DC exec -T control-plane sh -c 'wget -S -O- http://127.0.0.1:8000/ready; echo "wget exit=$?"' >&2 2>&1 || true
+  log "diagnostic: same probe sent straight to control-plane (127.0.0.1:8000/ready), bypassing the web container's nginx proxy entirely -- if this one succeeds but the web-side one above fails, the problem is nginx's proxy config/connectivity, not the app. Using python3, not wget: the control-plane image does not have wget installed, so every prior run of this probe silently printed 'wget: not found' and told us nothing:" >&2
+  $DC exec -T control-plane python3 -c '
+import urllib.request, urllib.error, sys
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=5) as r:
+        print("HTTP", r.status)
+        print(r.read().decode(errors="replace"))
+except urllib.error.HTTPError as e:
+    print("HTTP", e.code)
+    print(e.read().decode(errors="replace"))
+except Exception as e:
+    print("request failed:", type(e).__name__, e, file=sys.stderr)
+' >&2 2>&1 || true
   echo >&2
   log "control-plane log (startup/errors only -- the repetitive /ready access-log lines are filtered out below):" >&2
   $DC logs --no-color --tail 300 control-plane 2>&1 | grep -Ev 'GET /ready|GET /health' >&2 || true
@@ -96,9 +107,16 @@ else
   $DC logs --no-color --tail 60 web >&2 2>&1 || true
   log "diagnostic: governance container state -- production's live /api/ready currently reports aepx_governance failing with httpx.ReadError (a connection that dies mid-read, not a DNS/connect failure), and both staging overlay (128m/0.1cpu) and base compose (256m/0.25cpu) cap this container tightly. This reads the container's actual OOM/restart state rather than assuming that's the cause:" >&2
   GOV_CID=$($DC ps -q governance 2>/dev/null || true)
+  CP_CID=$($DC ps -q control-plane 2>/dev/null || true)
   if [ -n "$GOV_CID" ]; then
     docker inspect "$GOV_CID" --format 'OOMKilled={{.State.OOMKilled}} Status={{.State.Status}} ExitCode={{.State.ExitCode}} RestartCount={{.RestartCount}} StartedAt={{.State.StartedAt}} FinishedAt={{.State.FinishedAt}}' >&2 2>&1 || true
     docker stats "$GOV_CID" --no-stream --format 'mem_usage={{.MemUsage}} mem_pct={{.MemPerc}} cpu_pct={{.CPUPerc}}' >&2 2>&1 || true
+    echo >&2
+    log "diagnostic: network membership -- confirms control-plane and governance are actually on the same compose network. A long-running governance container that predates this deploy (see StartedAt above) being on a DIFFERENT or stale network than a freshly recreated control-plane container would itself explain a persistent-but-not-OOM connection failure, independent of governance's own health:" >&2
+    if [ -n "$CP_CID" ]; then
+      echo "control-plane networks: $(docker inspect "$CP_CID" --format '{{json .NetworkSettings.Networks}}' 2>/dev/null)" >&2
+      echo "governance networks:    $(docker inspect "$GOV_CID" --format '{{json .NetworkSettings.Networks}}' 2>/dev/null)" >&2
+    fi
     echo >&2
     log "governance container's own log, unfiltered, last 100 lines:" >&2
     $DC logs --no-color --tail 100 governance >&2 2>&1 || true

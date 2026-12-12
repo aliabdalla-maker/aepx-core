@@ -8,9 +8,13 @@ Governance unreachable, misconfigured, or returning anything but allowed=true ->
 """
 from __future__ import annotations
 
+import logging
+
 import httpx
 
 from app.config import settings
+
+log = logging.getLogger("aav.governance")
 
 _transport: httpx.BaseTransport | None = None
 
@@ -29,9 +33,20 @@ def evaluate(risk_level: str) -> dict:
         with httpx.Client(base_url=base, timeout=settings.governance_timeout_s, transport=_transport) as c:
             r = c.post("/policy/evaluate", params={"risk_level": risk_level})
         if r.status_code != 200:
+            log.warning("aepx-governance returned HTTP %s for risk_level=%s (base=%s)", r.status_code, risk_level, base)
             return {"allowed": False, "source": "aepx-governance", "reason": f"governance HTTP {r.status_code}"}
         body = r.json()
     except (httpx.HTTPError, ValueError) as exc:
+        # Previously this detail was discarded entirely: only the exception class name (e.g.
+        # "ReadError") ever reached /api/ready or anywhere else. That alone can't distinguish a
+        # DNS failure, a connection reset, a TLS problem, a timeout and a JSON-decode error from
+        # one another. Logging the full exception (with traceback, at WARNING so it's visible by
+        # default) is what the next real governance failure needs in order to establish root
+        # cause from evidence instead of guessing -- see the investigation in PR #476/#478.
+        log.warning(
+            "aepx-governance call failed for risk_level=%s (base=%s, timeout=%ss): %r",
+            risk_level, base, settings.governance_timeout_s, exc, exc_info=exc,
+        )
         return {"allowed": False, "source": "aepx-governance", "reason": f"governance unreachable: {type(exc).__name__}"}
     return {"allowed": body.get("allowed") is True, "source": "aepx-governance",
             "max_risk_level": body.get("max_risk_level"), "reason": body.get("reason", "")}
