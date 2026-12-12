@@ -5,6 +5,16 @@ Two independent checks must both allow an action:
   2. AEP-X Governance (`POST /policy/evaluate?risk_level=S<n>` in services/governance), the
      platform's independent risk ceiling.
 Governance unreachable, misconfigured, or returning anything but allowed=true -> deny.
+
+Retry safety: `/policy/evaluate` is a POST, which is not idempotent by default, so before
+`evaluate()` below retries it the endpoint itself (services/governance/app/main.py,
+`evaluate_policy`) was read to confirm it is safe to repeat. It is: the handler only reads an
+optional on-chain ceiling (`ledger.read_onchain_max_risk_level()`, itself a read-only contract
+`.call()`, never a `.transact()`) and an in-process constant, compares two ordinals, and returns a
+decision -- no database write, no audit-log insert, no state mutation anywhere on this path (the
+`governance.audit_log` INSERT lives in a different endpoint entirely). A retried call cannot
+double-apply a side effect because there is no side effect to double-apply; the worst case of
+retrying after the server already produced a response neither duplicates nor corrupts anything.
 """
 from __future__ import annotations
 
