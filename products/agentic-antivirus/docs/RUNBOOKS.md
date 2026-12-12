@@ -153,20 +153,41 @@ only confirms an existing account; it never creates one.
 The console shows "Continue with Google" when the control plane has a Google OAuth client ID. Google confirms the
 email address, so these accounts need no verification email; a first sign-in creates the account and organisation.
 
+**Use a client ID dedicated to AAV — do not reuse Business AI Manager's (or any other Equality Software app's)
+OAuth client.** AAV and BAM are co-hosted on the same VM and domain (see "Co-hosted deployment" above) but are
+otherwise independent products: separate containers, separate databases, separate `AAV_*`/`BAM_*` config. Sharing
+one OAuth client across them re-couples what the rest of the deployment deliberately keeps apart:
+- Google's consent screen shows the OAuth client's own registered app name, logo and support email to the person
+  signing in — with a shared client, someone signing into AAV sees BAM's (or whichever app owns the client)
+  branding, which is confusing and looks like the wrong product.
+- The client's authorized redirect URIs become a shared list that every co-hosted app's operator can edit; a typo
+  or a removed entry while maintaining one app can silently break sign-in for the others.
+- Restricting, rotating or deleting the client for one product's needs (e.g. a security review of BAM) affects
+  every product bolted onto it, including this one.
+
 1. Google Cloud console > APIs & Services > Credentials > Create credentials > OAuth client ID > Web application.
+   Name it for this product (e.g. "Agentic Antivirus") so the consent screen and the credentials list make the
+   ownership obvious. If an OAuth consent screen does not already exist for a project you're happy to dedicate to
+   AAV, configure one with AAV's own app name, logo and support email — not BAM's.
 2. Authorised JavaScript origins: `https://api.softwareequality.com`. The console uses Google Identity Services'
    redirect mode (`ux_mode: "redirect"`), which requires the exact callback URL to also be registered as an
-   Authorized redirect URI on the same OAuth client — it is not optional, and this client is shared with other
-   Equality Software apps, so add this app's own callback alongside theirs rather than replacing them:
+   Authorized redirect URI on this same (AAV-only) OAuth client — it is not optional:
    `https://api.softwareequality.com/apps/agentic-antivirus/api/v1/auth/oidc/callback`. No client secret is used:
    the console receives a Google ID token there and the control plane checks its signature, audience and issuer.
 3. Add to `/etc/aav/aav.env`, then rerun `deploy/cohost-install.sh`:
 
 ```
 AAV_OIDC_ISSUER=https://accounts.google.com
-AAV_OIDC_CLIENT_ID=<client id>.apps.googleusercontent.com
+AAV_OIDC_CLIENT_ID=<AAV's own client id>.apps.googleusercontent.com
 AAV_OIDC_JWKS_URL=https://www.googleapis.com/oauth2/v3/certs
 ```
+
+**Migrating off a client ID that was previously shared with BAM:** create the new client in the *same* Google
+Cloud project as the old one. Google's `sub` claim (the value AAV stores as the stable half of `oidc_subject`) is
+scoped to the Google Cloud project, not the individual OAuth client, so existing Google-linked AAV accounts keep
+matching on their next sign-in. Moving to a different project is not guaranteed to preserve `sub`, which would
+otherwise look like a new identity for existing Google-linked users; `aav.users.email` would still match first,
+so no account is lost, but confirm the two agree before relying on this.
 
 The desktop and mobile apps wrap the web console; Google blocks its sign-in inside embedded web views, so in those
 apps people use email and password (or sign in once in the browser console).
