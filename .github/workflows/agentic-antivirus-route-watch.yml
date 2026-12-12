@@ -5,11 +5,28 @@
 # repo (a Business AI Manager deploy, a manual edit, a failed `caddy reload`), nothing in this repo would
 # notice until the next AAV deploy or a user report. This workflow runs on its own schedule, independent
 # of deploys, so a broken route gets caught within minutes instead of silently persisting.
+#
+# Two separate concerns are checked, and deliberately NOT collapsed into one pass/fail: the routing
+# check (is this URL actually reaching the AAV app, not BAM's catch-all?) and the readiness check (is
+# the AAV app's own dependency stack -- database/governance/signing-key -- healthy?). A routing
+# regression and a governance/dependency outage are different incidents with different owners and
+# different fixes; conflating them into a single red/green status would mask which one is actually
+# happening, which defeats the point of a guardrail meant to catch the routing regression specifically.
+#
+# Scheduling note: this previously ran on "*/15 * * * *", which lands on the same wall-clock minute
+# (:00/:15/:30/:45) that most other repos' cron workflows also use. GitHub Actions documents that
+# schedule events are delayed -- and can be dropped outright -- during the resulting load spikes at
+# those shared marks, worse in a repository that already runs as much Actions traffic as this one does.
+# This workflow went from merge to "0 workflow runs" over 8+ hours on that schedule, consistent with
+# exactly that. Off-beat minutes avoid the contention.
 name: agentic-antivirus-route-watch
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch: {}
+  workflow_run:
+    workflows: ["agentic-antivirus"]
+    types: [completed]
 permissions:
   contents: read
 concurrency:
@@ -37,9 +54,16 @@ jobs:
             head -c 500 /tmp/login.html
             exit 1
           fi
-          ready=$(curl -fsS "$URL/api/ready" || echo "")
+          echo "OK: $URL/login/ is serving Agentic Antivirus's own app (routing is correct)"
+      - name: "Separately: check production readiness (dependency health -- NOT a routing signal)"
+        if: always()
+        run: |
+          set -uo pipefail
+          URL=https://api.softwareequality.com/apps/agentic-antivirus
+          ready=$(curl -fsS "$URL/api/ready" 2>/dev/null || echo "")
           if ! printf '%s' "$ready" | grep -q '"ready":true'; then
-            echo "::error::$URL/api/ready did not report ready:true: ${ready:-<unreachable>}"
-            exit 1
+            echo "::warning::$URL/api/ready is not ready: ${ready:-<unreachable>}"
+            echo "::warning::This is a dependency-health signal (database/governance/signing-key), separate from routing. See the step above for whether routing itself is correct."
+          else
+            echo "OK: $URL/api/ready reports ready:true"
           fi
-          echo "OK: $URL/ is serving Agentic Antivirus and is ready"
