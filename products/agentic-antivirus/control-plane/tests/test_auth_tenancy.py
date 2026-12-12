@@ -115,3 +115,31 @@ def test_invitation_only_mode_blocks_registration(client, monkeypatch):
     r = client.post("/v1/auth/register", json={"email": "x@example.com", "password": "long enough password",
                                                "organisation": "X"})
     assert r.status_code == 403
+
+
+def test_password_strength_guardrail(client):
+    """Length alone is no longer the whole policy: single-character-class and email-containing
+    passwords are rejected even once they clear the 12-char minimum."""
+    email = f"weak-{uuid.uuid4().hex[:6]}@example.com"
+    r = client.post("/v1/auth/register", json={"email": email, "password": "aaaaaaaaaaaa", "organisation": "X"})
+    assert r.status_code == 422
+    local = email.split("@", 1)[0]
+    r = client.post("/v1/auth/register", json={"email": email,
+                                               "password": f"{local} is my password 1!", "organisation": "X"})
+    assert r.status_code == 422
+    r = client.post("/v1/auth/register", json={"email": email, "password": "a sufficiently long pw",
+                                               "organisation": "X"})
+    assert r.status_code == 201
+
+
+def test_session_listing_and_revoke_all(client, new_account):
+    """GET /sessions lists active sessions for the signed-in account; revoke-all signs every one of
+    them out, including the session used to call it."""
+    a = new_account("sess")
+    assert len(a.get("/v1/auth/sessions").json()["sessions"]) == 1
+    tok2 = client.post("/v1/auth/login", json={"email": a.email, "password": "correct horse battery"}).json()
+    h2 = {"Authorization": f"Bearer {tok2['access_token']}"}
+    assert len(client.get("/v1/auth/sessions", headers=h2).json()["sessions"]) == 2
+    assert client.post("/v1/auth/sessions/revoke-all", headers=h2).json() == {"revoked": 2}
+    assert a.get("/v1/devices").status_code == 401
+    assert client.get("/v1/auth/sessions", headers=h2).status_code == 401
