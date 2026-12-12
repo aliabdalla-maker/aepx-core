@@ -60,10 +60,22 @@ jobs:
         run: |
           set -uo pipefail
           URL=https://api.softwareequality.com/apps/agentic-antivirus
-          ready=$(curl -fsS "$URL/api/ready" 2>/dev/null || echo "")
-          if ! printf '%s' "$ready" | grep -q '"ready":true'; then
-            echo "::warning::$URL/api/ready is not ready: ${ready:-<unreachable>}"
-            echo "::warning::This is a dependency-health signal (database/governance/signing-key), separate from routing. See the step above for whether routing itself is correct."
+          # Deliberately NOT curl -f: -f makes curl treat any non-2xx status (e.g. the 503 this
+          # endpoint returns when a dependency is unhealthy) as a hard failure and discard the
+          # response body, which is exactly the "ready endpoint unreachable" false signal that cost
+          # real time chasing in PRs #472-#475 (deploy.sh hit the same wget behaviour). A connection
+          # that never completes (DNS failure, refused, timeout) is a genuinely different condition
+          # from a connection that completes and returns a 503 with a real diagnostic body -- this
+          # step now tells those two apart instead of collapsing both into "unreachable".
+          code=$(curl -sS -o /tmp/ready.json -w '%{http_code}' "$URL/api/ready" 2>/tmp/ready.err || echo "000")
+          body=$(cat /tmp/ready.json 2>/dev/null || echo "")
+          if [ "$code" = "000" ]; then
+            echo "::warning::$URL/api/ready: connection/transport failure -- curl could not complete the request at all (not an application response). curl stderr:"
+            echo "::warning::$(cat /tmp/ready.err 2>/dev/null)"
+          elif printf '%s' "$body" | grep -q '"ready":true'; then
+            echo "OK: $URL/api/ready reports ready:true (HTTP $code)"
           else
-            echo "OK: $URL/api/ready reports ready:true"
+            echo "::warning::$URL/api/ready is not ready (HTTP $code). Response body:"
+            echo "::warning::$body"
+            echo "::warning::This is a dependency-health signal (database/governance/signing-key), separate from routing. See the step above for whether routing itself is correct."
           fi
