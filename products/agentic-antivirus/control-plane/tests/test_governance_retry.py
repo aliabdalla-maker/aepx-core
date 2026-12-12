@@ -60,6 +60,30 @@ def _configured_settings(max_attempts: int) -> object:
     )
 
 
+def test_successful_first_attempt_makes_exactly_one_request():
+    """A healthy call must not be retried "just in case": `evaluate()` has exactly one request
+    path (the loop body), reached once per attempt -- there is no separate request issued before
+    the loop. This pins that down with an explicit count rather than only checking the result."""
+    governance.settings = _configured_settings(max_attempts=3)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, json={"allowed": True, "max_risk_level": "S1", "reason": "ok"})
+
+    governance.set_transport(httpx.MockTransport(handler))
+
+    result = governance.evaluate("S0")
+
+    assert calls["n"] == 1, "a successful first attempt must make exactly one HTTP request"
+    assert result == {
+        "allowed": True,
+        "source": "aepx-governance",
+        "max_risk_level": "S1",
+        "reason": "ok",
+    }
+
+
 def test_transient_connection_reset_is_retried_and_recovers():
     governance.settings = _configured_settings(max_attempts=3)
     calls = {"n": 0}
@@ -81,6 +105,30 @@ def test_transient_connection_reset_is_retried_and_recovers():
         "reason": "ok",
     }
     assert calls["n"] == 3, "expected exactly two failed attempts before the third succeeded"
+    # and no fourth, silently-extra request after the loop returned:
+    assert calls["n"] <= governance.settings.governance_max_attempts
+
+
+def test_remote_protocol_error_on_first_attempt_then_success():
+    """Mirrors test_transient_connection_reset_is_retried_and_recovers but for the other
+    transport exception staging run #296 actually logged (httpx.RemoteProtocolError), and with
+    the failure on attempt 1 specifically rather than attempt 1-and-2, to pin down that a single
+    first-attempt failure still leads to exactly one retry (not zero, not two)."""
+    governance.settings = _configured_settings(max_attempts=3)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+        return httpx.Response(200, json={"allowed": True, "max_risk_level": "S1", "reason": "ok"})
+
+    governance.set_transport(httpx.MockTransport(handler))
+
+    result = governance.evaluate("S0")
+
+    assert calls["n"] == 2, "one failed attempt should trigger exactly one retry, not more"
+    assert result["allowed"] is True
 
 
 def test_persistent_remote_protocol_error_exhausts_retries_and_fails_closed():
@@ -181,3 +229,44 @@ def test_allowed_false_response_from_governance_is_respected_without_retry():
         "max_risk_level": "S0",
         "reason": "risk ceiling exceeded",
     }
+
+
+@pytest.mark.parametrize("configured_max_attempts", [0, -1, -5])
+def test_invalid_max_attempts_configuration_cannot_cause_zero_or_infinite_attempts(configured_max_attempts):
+    """A misconfigured AAV_GOVERNANCE_MAX_ATTEMPTS (0 or negative -- e.g. a typo'd env var, or an
+    operator setting it to "disable retries" and landing on 0 instead of 1) must not leave
+    `evaluate()` making zero requests (silently failing closed without ever trying governance) or
+    looping forever. `evaluate()` clamps with `max(1, settings.governance_max_attempts)`, so this
+    asserts that clamp actually holds: exactly one request, a normal result, loop terminates."""
+    governance.settings = _configured_settings(max_attempts=configured_max_attempts)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, json={"allowed": True, "max_risk_level": "S1", "reason": "ok"})
+
+    governance.set_transport(httpx.MockTransport(handler))
+
+    result = governance.evaluate("S0")
+
+    assert calls["n"] == 1, "an invalid (<=0) max-attempts setting must still make at least one request"
+    assert result["allowed"] is True
+
+
+def test_invalid_max_attempts_configuration_still_fails_closed_on_persistent_errors():
+    """The same clamp, but on the failure path: a misconfigured max-attempts must not turn into
+    an unbounded retry loop against a governance that is actually down."""
+    governance.settings = _configured_settings(max_attempts=0)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        raise httpx.ReadError("[Errno 104] Connection reset by peer", request=request)
+
+    governance.set_transport(httpx.MockTransport(handler))
+
+    result = governance.evaluate("S0")
+
+    assert calls["n"] == 1, "must make exactly the one (clamped-to-minimum) attempt, then stop"
+    assert result["allowed"] is False
+    assert "ReadError" in result["reason"]
