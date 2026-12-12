@@ -324,7 +324,7 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
     if not g_csrf_token or not csrf_cookie or g_csrf_token != csrf_cookie:
         raise HTTPException(400, "missing or mismatched CSRF token")
     sess = _oidc_exchange(credential, organisation="", locale="en")
-    page = _HANDOFF_HTML.format(token=json.dumps(sess["access_token"]).replace("<", "\u003c"))
+    page = _HANDOFF_HTML.format(token=json.dumps(sess["access_token"]).replace("<", "\\u003c"))
     return HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
                                        "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
