@@ -94,6 +94,17 @@ else
   $DC logs --no-color --tail 300 control-plane 2>&1 | grep -Ev 'GET /ready|GET /health' >&2 || true
   log "web (nginx) log, unfiltered, last 60 lines -- to see whether requests are even reaching nginx and what it does with them:" >&2
   $DC logs --no-color --tail 60 web >&2 2>&1 || true
+  log "diagnostic: governance container state -- production's live /api/ready currently reports aepx_governance failing with httpx.ReadError (a connection that dies mid-read, not a DNS/connect failure), and both staging overlay (128m/0.1cpu) and base compose (256m/0.25cpu) cap this container tightly. This reads the container's actual OOM/restart state rather than assuming that's the cause:" >&2
+  GOV_CID=$($DC ps -q governance 2>/dev/null || true)
+  if [ -n "$GOV_CID" ]; then
+    docker inspect "$GOV_CID" --format 'OOMKilled={{.State.OOMKilled}} Status={{.State.Status}} ExitCode={{.State.ExitCode}} RestartCount={{.RestartCount}} StartedAt={{.State.StartedAt}} FinishedAt={{.State.FinishedAt}}' >&2 2>&1 || true
+    docker stats "$GOV_CID" --no-stream --format 'mem_usage={{.MemUsage}} mem_pct={{.MemPerc}} cpu_pct={{.CPUPerc}}' >&2 2>&1 || true
+    echo >&2
+    log "governance container's own log, unfiltered, last 100 lines:" >&2
+    $DC logs --no-color --tail 100 governance >&2 2>&1 || true
+  else
+    echo "  (could not find a running governance container to inspect)" >&2
+  fi
   if [ -n "$PREV" ]; then
     git -C ../../.. checkout -q "$PREV"
     (cd "$DEPLOY_DIR" && AAV_BUILD_SHA=${PREV:0:12} $DC up -d --build)
