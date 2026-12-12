@@ -10,6 +10,35 @@ SITE=${AAV_SITE:-api.softwareequality.com}
 URL="https://$SITE/apps/agentic-antivirus"
 say() { printf '\n== %s\n' "$*"; }
 
+# Confirms the public URL is actually reaching THIS app, not falling through to whatever else shares
+# the proxy (e.g. Business AI Manager's catch-all). A bare HTTP 200 is not enough: a neighbour app's
+# SPA shell can return 200 for any unmatched path, so this checks for Agentic Antivirus's own asset
+# path baked into the login page, plus a real /api/ready response, with a few retries for a Caddy
+# reload that hasn't fully propagated yet.
+verify_route() {
+  local attempt code body ready
+  body=$(mktemp)
+  for attempt in 1 2 3 4 5; do
+    code=$(curl -fsS -o "$body" -w '%{http_code}' "$URL/login/" 2>/dev/null) || code="000"
+    if [ "$code" = "200" ] && grep -q 'agentic-antivirus/_next/' "$body"; then
+      ready=$(curl -fsS "$URL/api/ready" 2>/dev/null) || ready=""
+      if printf '%s' "$ready" | grep -q '"ready":true'; then
+        rm -f "$body"
+        return 0
+      fi
+    fi
+    sleep 3
+  done
+  echo "  $URL/login/ did not verify as Agentic Antivirus after $attempt attempts (last: HTTP ${code:-?}, ready=${ready:-<unreachable>})." >&2
+  echo "  This usually means the shared proxy is routing this path to another app -- check $CF_HOST for a" >&2
+  echo "  stale, duplicated or misplaced 'handle_path /apps/agentic-antivirus/*' entry, or a reload that failed." >&2
+  echo "  First 300 bytes of what was actually returned:" >&2
+  head -c 300 "$body" >&2 2>/dev/null || true
+  echo >&2
+  rm -f "$body"
+  return 1
+}
+
 say "1/6 swap (avoids the kernel killing processes when memory is short)"
 if [ "$(swapon --noheadings | wc -l)" = "0" ]; then
   fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
@@ -87,7 +116,17 @@ say "5/6 route $URL/ through $PROXY (backup, validate, roll back on failure)"
 CF_HOST=$(docker inspect "$PROXY" -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}')
 [ -n "$CF_HOST" ] && [ -f "$CF_HOST" ] || { echo "cannot find the Caddyfile mounted into $PROXY" >&2; exit 1; }
 if grep -q 'handle_path /apps/agentic-antivirus/\*' "$CF_HOST"; then
-  echo "route already present in $CF_HOST"
+  echo "route text already present in $CF_HOST; verifying it actually works before trusting it"
+  if verify_route; then
+    echo "verified: $URL/ is live and serving Agentic Antivirus"
+  else
+    echo "the route text is present but $URL/ is NOT serving Agentic Antivirus -- refusing to silently" >&2
+    echo "report success. This is most likely a stale/misplaced entry left by a previous install, or" >&2
+    echo "another app's deploy overwriting the shared Caddyfile after that entry was added. Inspect and" >&2
+    echo "fix $CF_HOST by hand (the 'already present' text match above is not a guarantee it still works)," >&2
+    echo "then rerun this script." >&2
+    exit 1
+  fi
 else
   BK="$CF_HOST.bak-$(date +%Y%m%d-%H%M%S)"; cp -p "$CF_HOST" "$BK"; echo "backup: $BK"
   python3 - "$CF_HOST" "$SITE" caddy-cohost.caddy <<'PY'
@@ -105,7 +144,13 @@ sys.exit(f"site block for {site} not found")
 PY
   if docker exec "$PROXY" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 \
      && docker exec "$PROXY" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; then
-    echo "route added and proxy reloaded"
+    echo "route added and proxy reloaded; verifying it actually works before trusting it"
+    if verify_route; then
+      echo "verified: $URL/ is live and serving Agentic Antivirus"
+    else
+      cp -p "$BK" "$CF_HOST"; docker exec "$PROXY" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || true
+      echo "the new route did not verify as working; original Caddyfile restored" >&2; exit 1
+    fi
   else
     cp -p "$BK" "$CF_HOST"; docker exec "$PROXY" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || true
     echo "proxy rejected the change; original Caddyfile restored" >&2; exit 1
@@ -113,8 +158,8 @@ PY
 fi
 
 say "6/6 public checks"
-sleep 2
-curl -fsS "$URL/api/ready" && echo
+verify_route || { echo "public checks failed after an apparently successful install -- treat this as a failed deploy, do not assume $URL/ is live" >&2; exit 1; }
+curl -fsS "$URL/api/ready"; echo
 curl -fsS -o /dev/null -w "console login page: HTTP %{http_code}\n" "$URL/login/"
 git -C ../../.. rev-parse HEAD > .last-verified-sha
 echo "deployed $(cat .last-verified-sha) at $URL/"
