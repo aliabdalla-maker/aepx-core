@@ -453,25 +453,53 @@ jobs:
           ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${GITHUB_SHA} && products/agentic-antivirus/deploy/deploy.sh ${GITHUB_SHA} staging && products/agentic-antivirus/deploy/deploy.sh ${GITHUB_SHA} production"
       - name: Verify the public endpoint is live and ready
         run: |
-          # Deliberately NOT curl -f: -f treats any non-2xx (e.g. the 503 this endpoint returns
-          # when a dependency is unhealthy) as a hard failure and discards the response body,
-          # which is exactly the "unreachable" false signal that cost real time chasing in PRs
-          # #472-#478 and was fixed in route-watch (PR #477) and deploy.sh's own probes (PR #478).
-          # This loop now shows the real HTTP status and body on every failed attempt, not just a
-          # bare non-zero exit, so a rolled-back/unhealthy production deploy is diagnosable from
-          # the workflow log alone instead of needing a follow-up SSH session.
+          # /api/ready can legitimately answer with a non-2xx status (e.g. 503 while a dependency is
+          # still starting) or with HTTP 200 and {"ready": false}; curl -f would turn the first into a
+          # hard, bodyless failure, and a bare substring grep can't tell "ready: false" apart from "the
+          # body wasn't JSON at all". Both already cost real debugging time in PRs #472-#478 and were
+          # fixed for route-watch (PR #477), deploy.sh (PR #478), and this same step once already
+          # (PR #480). This revision fixes two things PR #480 missed: (1) curl's own `-w '%{http_code}'`
+          # already prints "000" to stdout when it can't connect, so the old `|| echo "000"` fallback
+          # doubled it into "000000", which silently fell through to the generic "HTTP $code" branch
+          # instead of the transport-failure one (verified locally against a connection-refused
+          # target); (2) there was no --connect-timeout/--max-time, so a connection that was accepted
+          # but never answered had no bound of its own beyond the job's overall timeout (verified
+          # locally: without a timeout, a stalled connection blocks well past this step's own retry
+          # budget). Every attempt now makes exactly one bounded HTTP request and is classified as
+          # exactly one of: ready, HTTP 200 but application-reported not-ready, HTTP 200 with a body
+          # that isn't valid JSON, a non-200 HTTP status, or a transport failure -- and no further
+          # request is made once readiness succeeds.
           URL=https://api.softwareequality.com/apps/agentic-antivirus
           for i in $(seq 1 24); do
-            code=$(curl -sS -o /tmp/ready.json -w '%{http_code}' "$URL/api/ready" 2>/tmp/ready.err || echo "000")
-            if [ "$code" = "200" ] && grep -q '"ready":true' /tmp/ready.json 2>/dev/null; then
-              echo "Live: $GITHUB_SHA is ready in production" >> "$GITHUB_STEP_SUMMARY"; exit 0
-            fi
+            code=$(curl -sS --connect-timeout 5 --max-time 10 -o /tmp/ready.json -w '%{http_code}' "$URL/api/ready" 2>/tmp/ready.err)
             if [ "$code" = "000" ]; then
               echo "attempt $i/24: connection/transport failure -- $(cat /tmp/ready.err 2>/dev/null)" >&2
+            elif [ "$code" != "200" ]; then
+              echo "attempt $i/24: HTTP $code -- $(cat /tmp/ready.json 2>/dev/null)" >&2
             else
-              echo "attempt $i/24: HTTP $code: $(cat /tmp/ready.json 2>/dev/null)" >&2
+              status=$(python3 -c "
+          import json
+          try:
+              data = json.load(open('/tmp/ready.json'))
+          except Exception as e:
+              print('malformed:' + str(e))
+          else:
+              print('ready' if data.get('ready') is True else 'not-ready')
+          ")
+              case "$status" in
+                ready)
+                  echo "Live: $GITHUB_SHA is ready in production" >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                not-ready)
+                  echo "attempt $i/24: HTTP 200, application reports not ready -- $(cat /tmp/ready.json 2>/dev/null)" >&2
+                  ;;
+                *)
+                  echo "attempt $i/24: HTTP 200 but response body is not valid JSON ($status) -- $(cat /tmp/ready.json 2>/dev/null)" >&2
+                  ;;
+              esac
             fi
             sleep 10
           done
-          echo "Public readiness did not go true within 4 min (VM may have rolled back); see the per-attempt HTTP status/body above" >&2
+          echo "Public readiness did not go true within 4 min (VM may have rolled back); see the per-attempt status above" >&2
           exit 1
