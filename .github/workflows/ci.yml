@@ -41,6 +41,21 @@ jobs:
       - run: pip install -r services/${{ matrix.service }}/requirements.txt pytest httpx ruff==0.16.0
       - run: pip install fakeredis==2.41.0
         if: matrix.service == 'cache' || matrix.service == 'discovery'
+      # Guards against ci.yml's fakeredis pin (above) silently drifting from
+      # services/cache/requirements-dev.txt's own fakeredis pin again, the
+      # way it did before this pin was last bumped to 2.41.0. Scoped to the
+      # 'cache' matrix entry only, since that's the one service with a
+      # requirements-dev.txt fakeredis pin to compare against.
+      - name: Verify fakeredis pin matches services/cache/requirements-dev.txt
+        if: matrix.service == 'cache'
+        run: |
+          ci_pin=$(grep -oP '(?<=pip install fakeredis==)[0-9.]+' .github/workflows/ci.yml | head -1)
+          dev_pin=$(grep -oP '(?<=fakeredis==)[0-9.]+' services/cache/requirements-dev.txt | head -1)
+          if [ "$ci_pin" != "$dev_pin" ]; then
+            echo "::error::fakeredis pin drift detected: .github/workflows/ci.yml installs $ci_pin but services/cache/requirements-dev.txt pins $dev_pin. Keep these in sync."
+            exit 1
+          fi
+          echo "fakeredis pin consistent across ci.yml and requirements-dev.txt: $ci_pin"
       - run: ruff check services/${{ matrix.service }}
       # run from the service dir — tests import `app.main` relative to it.
       # `python -m pytest` (not bare `pytest`) puts that dir on sys.path so
