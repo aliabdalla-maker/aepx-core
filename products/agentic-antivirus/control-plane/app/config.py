@@ -41,6 +41,13 @@ class Settings:
     signing_key_file: str = field(default_factory=lambda: os.getenv("AAV_SIGNING_KEY_FILE", ""))
     governance_url: str = field(default_factory=lambda: os.getenv("AAV_GOVERNANCE_URL", ""))
     governance_timeout_s: float = field(default_factory=lambda: float(os.getenv("AAV_GOVERNANCE_TIMEOUT_S", "3")))
+    # Staging runs #291 and #296 (evidence documented in governance.py) established that governance
+    # itself answers every request it receives with 200 OK, is never OOM-killed, and shares the
+    # identical Docker network/NetworkID with control-plane -- yet the connection is intermittently
+    # reset at the transport layer (httpx.ReadError / RemoteProtocolError). Bounded retries on those
+    # specific transport errors (not on timeouts, which no evidence implicates) are the smallest
+    # evidence-justified correction; 3 total attempts by default.
+    governance_max_attempts: int = field(default_factory=lambda: _int("AAV_GOVERNANCE_MAX_ATTEMPTS", 3))
     aepx_bus_url: str = field(default_factory=lambda: os.getenv("AAV_AEPX_BUS_URL", ""))  # opt-in LLM via AEP-X bus
     file_store_dir: str = field(default_factory=lambda: os.getenv("AAV_FILE_STORE_DIR", "/var/lib/aav/files"))
     max_upload_bytes: int = field(default_factory=lambda: _int("AAV_MAX_UPLOAD_BYTES", 100 * 1024 * 1024))
