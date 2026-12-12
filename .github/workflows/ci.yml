@@ -39,7 +39,7 @@ jobs:
       # pull httpx transitively via another pin need it installed explicitly
       # or TestClient import fails outright).
       - run: pip install -r services/${{ matrix.service }}/requirements.txt pytest httpx ruff==0.16.0
-      - run: pip install fakeredis==2.37.0
+      - run: pip install fakeredis==2.41.0
         if: matrix.service == 'cache' || matrix.service == 'discovery'
       - run: ruff check services/${{ matrix.service }}
       # run from the service dir — tests import `app.main` relative to it.
