@@ -453,10 +453,25 @@ jobs:
           ssh -i k -o StrictHostKeyChecking=accept-new "$SSH_USER@$HOST" "cd /opt/aepx-core && git fetch && git checkout ${GITHUB_SHA} && products/agentic-antivirus/deploy/deploy.sh ${GITHUB_SHA} staging && products/agentic-antivirus/deploy/deploy.sh ${GITHUB_SHA} production"
       - name: Verify the public endpoint is live and ready
         run: |
+          # Deliberately NOT curl -f: -f treats any non-2xx (e.g. the 503 this endpoint returns
+          # when a dependency is unhealthy) as a hard failure and discards the response body,
+          # which is exactly the "unreachable" false signal that cost real time chasing in PRs
+          # #472-#478 and was fixed in route-watch (PR #477) and deploy.sh's own probes (PR #478).
+          # This loop now shows the real HTTP status and body on every failed attempt, not just a
+          # bare non-zero exit, so a rolled-back/unhealthy production deploy is diagnosable from
+          # the workflow log alone instead of needing a follow-up SSH session.
+          URL=https://api.softwareequality.com/apps/agentic-antivirus
           for i in $(seq 1 24); do
-            if curl -fsS https://api.softwareequality.com/apps/agentic-antivirus/api/ready | grep -q '"ready":true'; then
+            code=$(curl -sS -o /tmp/ready.json -w '%{http_code}' "$URL/api/ready" 2>/tmp/ready.err || echo "000")
+            if [ "$code" = "200" ] && grep -q '"ready":true' /tmp/ready.json 2>/dev/null; then
               echo "Live: $GITHUB_SHA is ready in production" >> "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            if [ "$code" = "000" ]; then
+              echo "attempt $i/24: connection/transport failure -- $(cat /tmp/ready.err 2>/dev/null)" >&2
+            else
+              echo "attempt $i/24: HTTP $code: $(cat /tmp/ready.json 2>/dev/null)" >&2
             fi
             sleep 10
           done
-          echo "Public readiness did not go true within 4 min (VM may have rolled back)" >&2; exit 1
+          echo "Public readiness did not go true within 4 min (VM may have rolled back); see the per-attempt HTTP status/body above" >&2
+          exit 1
