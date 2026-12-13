@@ -54,8 +54,20 @@ if [ ! -f /etc/aav/aav.env ]; then
 AAV_POSTGRES_PASSWORD=$(openssl rand -hex 24)
 AAV_APP_DB_PASSWORD=$(openssl rand -hex 24)
 AAV_SIGNING_KEY_PATH=/etc/aav/signing_key.pem
+# Outbound mail (account verification, password reset, invitations). Left unset on purpose -- this
+# installer has no SMTP credentials to put here -- but mail delivery stays off until all of
+# AAV_SMTP_HOST and AAV_MAIL_FROM are set and AAV_SMTP_PASSWORD (or AAV_SMTP_PASSWORD_FILE, preferred)
+# is set if AAV_SMTP_USER is non-empty; see control-plane/app/mailer.py:configured(). Until then every
+# verification/reset/invite email queues in aav.outbound_mail and is never sent (register() still
+# returns 201; its "email_verification" field says "delivery_not_configured" when this is the case).
+# guard.py warns (does not block) on every deploy while these stay unset.
+#AAV_SMTP_HOST=
+#AAV_SMTP_PORT=587
+#AAV_SMTP_USER=
+#AAV_SMTP_PASSWORD_FILE=
+#AAV_MAIL_FROM=
 EOF
-  echo "generated /etc/aav/aav.env"
+  echo "generated /etc/aav/aav.env (outbound mail left unconfigured -- see the comments in the file)"
 else echo "keeping existing /etc/aav/aav.env"; fi
 if [ ! -f /etc/aav/signing_key.pem ]; then
   openssl genpkey -algorithm ed25519 -out /etc/aav/signing_key.pem
