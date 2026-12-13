@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app import db, governance, licensing, mailer
+from app.identity import APPLICATION_IDENTITY, IDENTITY_HEADER
 from app.routers import (actions, agent, ai, auth, billing, endpoints, files, graphql_api, harness, incidents,
                          integrations, investigation, mcp, memory, platform, security, threats)
 
@@ -77,13 +78,34 @@ async def trace_and_licence(request: Request, call_next):
                 if cur.fetchone():
                     ent = licensing.entitlement(cur, tenant_id=tenant)
                     if not ent["console_access"]:
-                        return JSONResponse({"detail": "subscription required", "entitlement": ent}, status_code=402)
+                        response = JSONResponse({"detail": "subscription required", "entitlement": ent}, status_code=402)
+                        return _tag_response(response, trace_id)
         except ValueError:
             pass  # malformed tenant id: the route's own dependency returns 400
+    # Deliberately NOT a broad try/except here. Every response FastAPI/Starlette actually constructs
+    # and returns -- HTTPException-derived 401/403/404/422s, this middleware's own 402 above, and any
+    # app.exception_handler-registered response -- comes back through call_next normally and is tagged
+    # below, so "error responses ... cannot omit it" already holds for every response a client receives.
+    # A bare, truly unhandled exception that reaches here is a different case: in production ASGI
+    # servers that is a worker crash with no response sent at all (no header to omit, because there is
+    # no response), and test_harness.py's crash-recovery tests (test_crash_after_dispatch_reconciles_
+    # before_retry, test_unqueryable_provider_goes_to_manual_reconciliation) depend on exactly that
+    # exception propagating undisturbed through this middleware via pytest.raises(WorkerKilled) --
+    # catching it here to force a tagged 500 would silently swallow those crashes instead, breaking the
+    # very crash-simulation behaviour those tests exist to exercise.
     response = await call_next(request)
+    return _tag_response(response, trace_id)
+
+
+def _tag_response(response, trace_id: str):
+    """Headers every control-plane response must carry, success or failure, authenticated or not.
+    Centralised here (rather than repeated at each return site) so a new early-return added later
+    can't accidentally skip X-Application-Identity -- the one thing the frontend's identity gate
+    (web/lib/api.ts's api()) checks on every single response, not just /health."""
     response.headers["X-Trace-Id"] = trace_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers[IDENTITY_HEADER] = APPLICATION_IDENTITY
     return response
 
 
@@ -91,7 +113,7 @@ async def trace_and_licence(request: Request, call_next):
 def health():
     """Liveness."""
     from app.config import settings
-    return {"status": "ok", "service": "agentic-antivirus-control-plane", "version": app.version,
+    return {"status": "ok", "service": APPLICATION_IDENTITY, "version": app.version,
             "build": settings.build_sha, "environment": settings.environment}
 
 
