@@ -7,6 +7,32 @@ export function apiUrl(): string {
   return new URL(API_BASE, typeof location === "undefined" ? "https://localhost" : location.origin).href.replace(/\/$/, "");
 }
 
+// AAV and Business AI Manager (BAM) are co-hosted behind one shared reverse proxy on the same VM/domain
+// (see products/agentic-antivirus/deploy/caddy-cohost.caddy): the proxy's exact `handle_path` route and
+// this build's baked-in API_BASE are what keep this console talking to AAV's own control-plane rather
+// than a neighbour app's. Both of those are config, not something the browser can see -- a stale/misrouted
+// proxy entry or a misconfigured build would otherwise be invisible to the page itself, which would just
+// render whatever JSON came back under AAV's own branding. `/health` already reports a server-derived
+// `service` identity (app/main.py); this checks that value before any authenticated content is rendered,
+// so a wrong backend is refused instead of silently displayed. This is defense-in-depth, not a reaction to
+// a reproduced incident -- see the isolation tests alongside this file for what is independently enforced
+// at the proxy/build-config layer.
+export const EXPECTED_SERVICE_IDENTITY = "agentic-antivirus-control-plane";
+
+/** Resolves true only if `${API_BASE}/health` is reachable and identifies itself as AAV's own control
+ * plane. Never throws: any failure (network error, non-OK status, malformed body, wrong identity) resolves
+ * false, so a caller can fail closed on anything other than an explicit, confirmed "yes". */
+export async function verifyAppIdentity(fetcher: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const res = await fetcher(`${API_BASE}/health`);
+    if (!res.ok) return false;
+    const data = await res.json();
+    return data?.service === EXPECTED_SERVICE_IDENTITY;
+  } catch {
+    return false;
+  }
+}
+
 const TOKEN = "aav.token";
 const TENANT = "aav.tenant";
 
