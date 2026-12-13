@@ -41,6 +41,51 @@ jobs:
       - run: pip install -r services/${{ matrix.service }}/requirements.txt pytest httpx ruff==0.16.0
       - run: pip install fakeredis==2.41.0
         if: matrix.service == 'cache' || matrix.service == 'discovery'
+      # Guards against ci.yml's fakeredis pin (above) silently drifting from
+      # services/cache/requirements-dev.txt's own fakeredis pin again, the
+      # way it did before this pin was last bumped to 2.41.0. Scoped to the
+      # 'cache' matrix entry only, since that's the one service with a
+      # requirements-dev.txt fakeredis pin to compare against. Fails loudly
+      # (rather than silently passing) if either pin is missing entirely or
+      # if either file contains more than one fakeredis==X.Y.Z declaration,
+      # since either case means this check can no longer trust what it read.
+      - name: Verify fakeredis pin matches services/cache/requirements-dev.txt
+        if: matrix.service == 'cache'
+        run: |
+          set -euo pipefail
+          ci_matches=$(grep -oP '(?<=pip install fakeredis==)[0-9][0-9.]*' .github/workflows/ci.yml || true)
+          dev_matches=$(grep -oP '(?<=^fakeredis==)[0-9][0-9.]*' services/cache/requirements-dev.txt || true)
+
+          ci_count=$(printf '%s\n' "$ci_matches" | grep -c '.' || true)
+          dev_count=$(printf '%s\n' "$dev_matches" | grep -c '.' || true)
+
+          if [ "$ci_count" -eq 0 ]; then
+            echo "::error::Could not find a fakeredis==<version> pin in .github/workflows/ci.yml (expected: pip install fakeredis==X.Y.Z)"
+            exit 1
+          fi
+          if [ "$ci_count" -gt 1 ]; then
+            joined_ci=$(printf '%s ' "$ci_matches")
+            echo "::error::Found $ci_count ambiguous fakeredis pins in .github/workflows/ci.yml: $joined_ci-- exactly one is expected"
+            exit 1
+          fi
+          if [ "$dev_count" -eq 0 ]; then
+            echo "::error::Could not find a fakeredis==<version> pin in services/cache/requirements-dev.txt"
+            exit 1
+          fi
+          if [ "$dev_count" -gt 1 ]; then
+            joined_dev=$(printf '%s ' "$dev_matches")
+            echo "::error::Found $dev_count ambiguous fakeredis pins in services/cache/requirements-dev.txt: $joined_dev-- exactly one is expected"
+            exit 1
+          fi
+
+          ci_pin="$ci_matches"
+          dev_pin="$dev_matches"
+
+          if [ "$ci_pin" != "$dev_pin" ]; then
+            echo "::error::fakeredis pin drift detected: .github/workflows/ci.yml installs $ci_pin but services/cache/requirements-dev.txt pins $dev_pin. Keep these in sync."
+            exit 1
+          fi
+          echo "fakeredis pin consistent across ci.yml and requirements-dev.txt: $ci_pin"
       - run: ruff check services/${{ matrix.service }}
       # run from the service dir — tests import `app.main` relative to it.
       # `python -m pytest` (not bare `pytest`) puts that dir on sys.path so
