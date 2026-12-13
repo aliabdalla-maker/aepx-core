@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
-import { api, describeError, session, verifyAppIdentity } from "../lib/api";
+import { AppIdentityError, api, describeError, isIdentityCompromised, onIdentityCompromised, session, verifyAppIdentity } from "../lib/api";
 import { LOCALES, localeName, useI18n } from "../lib/i18n";
 import { formatDateTime } from "../lib/format";
 import { AssistantDrawer } from "./AssistantDrawer";
@@ -42,6 +42,14 @@ export function Shell({ children, pending }: { children: ReactNode; pending?: nu
   // response would otherwise look wrong to this component -- it would just render whatever came back.
   const [identityOk, setIdentityOk] = useState<boolean | null>(null);
 
+  // Covers every api() call this app ever makes, not only the auth/licence calls this effect issues
+  // directly below -- any component, anywhere in the tree, whose api() call hits a response that
+  // doesn't carry AAV's own identity header flips this immediately. That is what closes the "correct
+  // /health, wrong endpoint" partial-routing gap: the initial check below only ever proved /health was
+  // fine, and a later, different endpoint being misrouted must still produce this same fail-closed
+  // screen, not a generic error banner buried in whichever page happened to be open.
+  useEffect(() => onIdentityCompromised(() => setIdentityOk(false)), []);
+
   useEffect(() => {
     if (!session.token()) { router.replace("/login"); return; }
     let cancelled = false;
@@ -59,7 +67,23 @@ export function Shell({ children, pending }: { children: ReactNode; pending?: nu
         setMe(m);
         if (!session.tenant() && m.tenants[0]) session.setTenant(m.tenants[0].tenant_id);
         return api<Entitlement>("/v1/licence").then(setEnt);
-      }).catch((e) => { setErr(describeError(e)); if ((e as any).status === 401) { session.clear(); router.replace("/login"); } });
+      }).catch((e) => {
+        // isIdentityCompromised() is checked in addition to `e instanceof AppIdentityError` because this
+        // effect's two api() calls (auth/me, then licence) are not the only api() calls in flight around
+        // this same mount -- a page's own useApi() calls (e.g. app/page.tsx's /v1/incidents, /v1/licence)
+        // can race ahead and trip the shared identity gate (lib/api.ts's identityCompromised flag) first.
+        // When that happens, a request that had already been dispatched before the trip -- using session
+        // headers that were valid at dispatch time but got cleared by the other call's markIdentityCompromised()
+        // before this one's response was handled -- can come back as an ordinary, correctly-identified 401
+        // (ApiError), not an AppIdentityError, purely because of dispatch ordering. Treating that as a plain
+        // "your session expired, go to /login" would let an identity failure elsewhere in the app silently
+        // win a race against this fail-closed screen and send the user to the login page instead of showing
+        // it. So: once the shared gate is tripped for any reason, every subsequent error here is treated as
+        // part of that same identity failure, never as an independent, ordinary session expiry.
+        if (e instanceof AppIdentityError || isIdentityCompromised()) { setIdentityOk(false); return; } // same fail-closed screen, not an error banner
+        setErr(describeError(e));
+        if ((e as any).status === 401) { session.clear(); router.replace("/login"); }
+      });
     });
     return () => { cancelled = true; };
   }, [router]);
