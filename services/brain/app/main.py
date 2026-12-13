@@ -18,6 +18,7 @@ Governance Engine's unconditional audit consumer captures every
 self-healing action automatically (Law 8) — the brain does not get to
 act silently.
 """
+from contextlib import asynccontextmanager
 import json
 import os
 import threading
@@ -26,7 +27,6 @@ import time
 import httpx
 from fastapi import FastAPI
 
-app = FastAPI(title="AEP-X Brain", version="0.1.0")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://aepx:aepx_dev_only@postgres:5432/aepx")
 GOVERNANCE_URL = os.getenv("GOVERNANCE_URL", "http://governance:8000")
@@ -254,14 +254,60 @@ def _check_services():
 
 
 def _monitor_loop():
-    while True:
+    while not _monitor_stop.is_set():
         try:
             _check_services()
             _check_ollama()
             _recompute_reliability_and_circuits()
         except Exception:
             pass
-        time.sleep(POLL_INTERVAL)
+        # wait() returns early (without raising) the moment _monitor_stop is
+        # set, instead of sleeping out the full POLL_INTERVAL on shutdown.
+        _monitor_stop.wait(POLL_INTERVAL)
+
+
+_monitor_started = threading.Event()
+_monitor_stop = threading.Event()
+_monitor_thread: threading.Thread | None = None
+
+
+def start_monitor():
+    """Start the self-healing loop once, on app startup (never at import time).
+
+    Starting at import raced unit tests and any tooling that imports this module:
+    a concurrent recompute could move a circuit HALF_OPEN -> OPEN mid-test.
+    Set BRAIN_MONITOR_ENABLED=false to disable (e.g. one-off scripts).
+    """
+    global _monitor_thread
+    if os.getenv("BRAIN_MONITOR_ENABLED", "true").lower() != "true" or _monitor_started.is_set():
+        return
+    _monitor_started.set()
+    _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True, name="brain-monitor")
+    _monitor_thread.start()
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    """FastAPI's supported replacement for the removed `add_event_handler`
+    startup/shutdown API (Starlette dropped it; see services/brain's pinned
+    fastapi==0.165.2 changelog). Everything before `yield` runs on startup,
+    everything after runs on shutdown.
+    """
+    start_monitor()
+    try:
+        yield
+    finally:
+        # Orderly-but-non-blocking shutdown: signal the loop to stop so it
+        # won't start another iteration, then give it a brief moment to
+        # notice. The thread is also a daemon thread (started above), so the
+        # process can still exit cleanly even if it hasn't woken up yet --
+        # we never block shutdown on an indefinite `join()`.
+        _monitor_stop.set()
+        if _monitor_thread is not None:
+            _monitor_thread.join(timeout=0.1)
+
+
+app = FastAPI(title="AEP-X Brain", version="0.1.0", lifespan=_lifespan)
 
 
 @app.get("/health")
@@ -322,22 +368,3 @@ def incidents(limit: int = 100):
         except Exception:
             conn.close()
     return list(reversed(_incidents_fallback))[:limit]
-
-
-_monitor_started = threading.Event()
-
-
-def start_monitor():
-    """Start the self-healing loop once, on app startup (never at import time).
-
-    Starting at import raced unit tests and any tooling that imports this module:
-    a concurrent recompute could move a circuit HALF_OPEN -> OPEN mid-test.
-    Set BRAIN_MONITOR_ENABLED=false to disable (e.g. one-off scripts).
-    """
-    if os.getenv("BRAIN_MONITOR_ENABLED", "true").lower() != "true" or _monitor_started.is_set():
-        return
-    _monitor_started.set()
-    threading.Thread(target=_monitor_loop, daemon=True, name="brain-monitor").start()
-
-
-app.add_event_handler("startup", start_monitor)
