@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 
+from app.identity import APPLICATION_IDENTITY
+
 EXCLUDED = "health,ready,/api/health,/api/ready"
 
 
@@ -23,7 +25,7 @@ def setup(app, exporter=None) -> bool:
     from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
 
     resource = Resource.create({
-        "service.name": os.getenv("OTEL_SERVICE_NAME", "agentic-antivirus-control-plane"),
+        "service.name": os.getenv("OTEL_SERVICE_NAME", APPLICATION_IDENTITY),
         "service.version": app.version,
         "deployment.environment": os.getenv("AAV_ENVIRONMENT", "development"),
         "service.instance.id": os.getenv("AAV_BUILD_SHA", "unknown"),
