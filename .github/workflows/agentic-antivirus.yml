@@ -102,11 +102,18 @@ jobs:
           (cd $P && AAV_CONSOLE_OUT=web/out AAV_API=http://127.0.0.1:8000 python -m uvicorn --app-dir tools serve_console:app --port 8080 &)
           sleep 8
           SEED=$(cd $P && AAV_API=http://127.0.0.1:8000 AAV_PSQL=postgresql://postgres:ci@127.0.0.1/aav python tools/seed_demo.py)
+          echo "$SEED" > /tmp/aav-seed.json
           python $P/web/scripts/a11y_check.py http://127.0.0.1:8080 $P/web/node_modules/axe-core/axe.min.js \
             $(echo "$SEED" | python -c "import sys,json;d=json.load(sys.stdin);print(d['token'],d['tenant'])") | tee aav-a11y.json
+      - name: "Application-identity isolation gate (AAV/BAM co-host: fails closed on a wrong backend)"
+        run: |
+          python $P/web/scripts/identity_isolation_check.py http://127.0.0.1:8080 \
+            $(python -c "import json;d=json.load(open('/tmp/aav-seed.json'));print(d['token'],d['tenant'])") \
+            | tee aav-identity-isolation.json
+          python -c "import json,sys;d=json.load(open('aav-identity-isolation.json'));sys.exit(1 if d['failed'] else 0)"
       - uses: actions/upload-artifact@v7
         if: always()
-        with: { name: aav-console, path: "aav-a11y.json\n${{ env.P }}/web/out" }
+        with: { name: aav-console, path: "aav-a11y.json\naav-identity-isolation.json\n${{ env.P }}/web/out" }
 
   security:
     runs-on: ubuntu-latest
