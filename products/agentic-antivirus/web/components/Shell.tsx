@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
-import { api, describeError, session } from "../lib/api";
+import { api, describeError, session, verifyAppIdentity } from "../lib/api";
 import { LOCALES, localeName, useI18n } from "../lib/i18n";
 import { formatDateTime } from "../lib/format";
 import { AssistantDrawer } from "./AssistantDrawer";
@@ -36,15 +36,57 @@ export function Shell({ children, pending }: { children: ReactNode; pending?: nu
   const [me, setMe] = useState<any>(null);
   const [ent, setEnt] = useState<Entitlement | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // null = not yet checked, true = confirmed talking to AAV's own control plane, false = refused.
+  // Checked before any authenticated data is fetched or rendered: AAV and BAM are co-hosted behind one
+  // shared reverse proxy (see lib/api.ts's verifyAppIdentity), and nothing about a wrong backend's
+  // response would otherwise look wrong to this component -- it would just render whatever came back.
+  const [identityOk, setIdentityOk] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!session.token()) { router.replace("/login"); return; }
-    api("/v1/auth/me").then((m) => {
-      setMe(m);
-      if (!session.tenant() && m.tenants[0]) session.setTenant(m.tenants[0].tenant_id);
-      return api<Entitlement>("/v1/licence").then(setEnt);
-    }).catch((e) => { setErr(describeError(e)); if ((e as any).status === 401) { session.clear(); router.replace("/login"); } });
+    let cancelled = false;
+    verifyAppIdentity().then((ok) => {
+      if (cancelled) return;
+      setIdentityOk(ok);
+      if (!ok) {
+        // Fail closed: do not fetch or render any authenticated content from a backend that didn't
+        // confirm it is AAV's own control plane. Clear the session too, so a stale/misrouted proxy
+        // can't leave a token sitting around to be replayed once routing is fixed by someone else.
+        session.clear();
+        return;
+      }
+      api("/v1/auth/me").then((m) => {
+        setMe(m);
+        if (!session.tenant() && m.tenants[0]) session.setTenant(m.tenants[0].tenant_id);
+        return api<Entitlement>("/v1/licence").then(setEnt);
+      }).catch((e) => { setErr(describeError(e)); if ((e as any).status === 401) { session.clear(); router.replace("/login"); } });
+    });
+    return () => { cancelled = true; };
   }, [router]);
+
+  if (identityOk === false) {
+    return (
+      <div className="frame">
+        <main className="main" role="alert">
+          <h1>Can&rsquo;t confirm this is Agentic Antivirus</h1>
+          <p className="banner warn">
+            This page could not confirm it is talking to Agentic Antivirus&rsquo;s own service. For your
+            safety, nothing has been loaded. This can happen if the shared connection this console runs
+            behind is temporarily misconfigured.
+          </p>
+          <p>
+            <button onClick={() => location.reload()}>Try again</button>{" "}
+            <Link href="/login">Back to sign in</Link>
+          </p>
+        </main>
+      </div>
+    );
+  }
+  if (identityOk === null) {
+    // Still checking: render nothing authenticated yet rather than flash content that might belong
+    // to the wrong application.
+    return <div className="frame" aria-busy="true" />;
+  }
 
   const logout = async () => {
     try { await api("/v1/auth/logout", { method: "POST" }); } catch { /* already gone */ }
