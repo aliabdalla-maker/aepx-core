@@ -1,6 +1,6 @@
-fastapi==0.165.2
-uvicorn[standard]==0.55.0
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
 pydantic==2.14.4
 pyjwt==2.15.1
 cryptography==51.0.1
-base58==2.1.1
+base58==2.2.0
