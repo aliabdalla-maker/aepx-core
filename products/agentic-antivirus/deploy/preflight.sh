@@ -13,9 +13,23 @@ REGION="${AAV_OCI_REGION:-uk-london-1}"
 fail() { echo "STOP: $*" >&2; exit 1; }
 command -v oci >/dev/null || fail "OCI CLI not available"
 [ -n "${AAV_COMPARTMENT_OCID:-}" ] || fail "AAV_COMPARTMENT_OCID not set (register PRJ-31)"
-TENANCY=$(oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data."compartment-id"' --raw-output 2>/dev/null) \
-  || fail "cannot read the compartment: authenticate and check the OCID"
-TENANCY=${TENANCY:-$AAV_COMPARTMENT_OCID}  # the compartment given may already be the tenancy/root (no sub-compartments)
+# Resolve the tenancy from the active OCI CLI profile, not the target compartment's
+# parent. The latter is only the tenancy for a direct child and is wrong for nested compartments.
+PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
+CONFIG="${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}"
+TENANCY="${OCI_TENANCY_OCID:-}"
+if [ -z "$TENANCY" ] && [ -r "$CONFIG" ]; then
+  TENANCY=$(awk -v section="[$PROFILE]" '
+    $0 == section { in_profile=1; next }
+    /^\[/ { in_profile=0 }
+    in_profile && /^tenancy[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, ""); gsub(/[[:space:]]/, ""); print; exit
+    }
+  ' "$CONFIG")
+fi
+[[ "$TENANCY" == ocid1.tenancy.* ]] || fail "cannot resolve tenancy OCID from OCI_TENANCY_OCID or active OCI CLI profile ($PROFILE)"
+oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data.id' --raw-output >/dev/null 2>&1 \
+  || fail "cannot read target compartment: authenticate and check AAV_COMPARTMENT_OCID"
 [ "$(oci iam region-subscription list --query "data[?\"region-name\"=='$REGION'] | length(@)" --raw-output)" = "1" ] \
   || fail "tenancy is not subscribed to $REGION"
 echo "1/7 region $REGION and compartment verified"
@@ -38,11 +52,29 @@ IMG=$(oci compute image list --region "$REGION" --compartment-id "$AAV_COMPARTME
 [ -n "$IMG" ] && [ "$IMG" != "null" ] || fail "no Ubuntu image compatible with A1.Flex"
 echo "4/7 image: $IMG"
 
-BV=$(oci bv volume list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --query 'sum(data[?"lifecycle-state"==`AVAILABLE`]."size-in-gbs")' --raw-output 2>/dev/null || echo 0)
-BOOT=$(oci bv boot-volume list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --availability-domain "$AD" --query 'sum(data[]."size-in-gbs")' --raw-output 2>/dev/null || echo 0)
-TOTAL=$(( ${BV%.*} + ${BOOT%.*} ))
-[ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB; Always Free allows 200 GB total and this plan needs 50 GB"
-echo "5/7 storage in use: ${TOTAL} GB (plan adds at most 50 GB boot volume)"
+# Storage allowance is tenancy/region-wide, not limited to the target compartment.
+# Include attached IN_USE volumes and paginate every list. Any failed inventory call is a
+# STOP condition: treating an OCI API/permission error as zero would produce a false-safe result.
+BV_JSON=$(oci bv volume list --region "$REGION" --compartment-id "$TENANCY" \
+  --compartment-id-in-subtree true --all --output json) \
+  || fail "cannot inventory block volumes across the tenancy in $REGION"
+BV=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BV_JSON") \
+  || fail "cannot calculate block-volume storage"
+AD_JSON=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --output json) \
+  || fail "cannot list availability domains for storage inventory"
+BOOT=0
+while IFS= read -r volume_ad; do
+  [ -n "$volume_ad" ] || continue
+  BOOT_JSON=$(oci bv boot-volume list --region "$REGION" --compartment-id "$TENANCY" \
+    --compartment-id-in-subtree true --availability-domain "$volume_ad" --all --output json) \
+    || fail "cannot inventory boot volumes in $volume_ad"
+  AD_BOOT=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BOOT_JSON") \
+    || fail "cannot calculate boot-volume storage in $volume_ad"
+  BOOT=$((BOOT + AD_BOOT))
+done < <(python3 -c 'import json,sys; print("\\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON")
+TOTAL=$((BV + BOOT))
+[ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB across tenancy $TENANCY; Always Free allows 200 GB total and this plan needs 50 GB"
+echo "5/7 tenancy-wide storage in $REGION: ${TOTAL} GB (block: ${BV} GB, boot: ${BOOT} GB; plan adds at most 50 GB boot volume)"
 
 LBS=$(oci lb load-balancer list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --query 'length(data)' --raw-output 2>/dev/null || echo 0)
 echo "6/7 existing load balancers: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
