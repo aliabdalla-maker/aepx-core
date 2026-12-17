@@ -20,7 +20,9 @@ Scenario data is a JSON file named by the MOCK_OCI_SCENARIO environment variable
       "bv.volume.list":               {"<compartment-id>": [{"size-in-gbs": N, "lifecycle-state": "..."}]},
       "bv.boot-volume.list":          {"<compartment-id>|<availability-domain>": [...]},
       "lb.load-balancer.list":        {"<compartment-id>": [...]},
-      "compute.instance.list":        {"<compartment-id>": [...]}
+      "compute.instance.list":        {"<compartment-id>": [...]},
+      "os.ns.get":                    {"default": "<namespace-string>"},
+      "os.bucket.get":                {"<bucket-name>": {...} | "__fail__", "default": {...}}
     }
 
 Any leaf value of the literal string "__fail__" makes this mock exit 1 with a message on stderr,
@@ -62,6 +64,8 @@ def resolve_data(cmd: str, flags: dict[str, object], table: dict[str, object]):
     elif cmd == "bv.boot-volume.list":
         candidates = [f'{flags.get("compartment-id")}|{flags.get("availability-domain")}',
                       flags.get("compartment-id")]
+    elif cmd == "os.bucket.get":
+        candidates = [flags.get("bucket-name")]
     else:
         candidates = [flags.get("compartment-id")]
     for key in candidates:
@@ -129,6 +133,8 @@ def main() -> int:
         emit(data.get("available") if isinstance(data, dict) else None, raw)
     elif cmd == "compute.image.list" and query == 'data[0]."display-name"':
         emit(data[0]["display-name"] if data else None, raw)
+    elif cmd == "os.ns.get" and query == "data":
+        emit(data, raw)
     else:
         print(f"mock-oci: unrecognised query for {cmd}: {query!r}", file=sys.stderr)
         return 2
