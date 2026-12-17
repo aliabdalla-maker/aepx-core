@@ -16,7 +16,7 @@ DEPLOY = AAV_ROOT / "deploy"
 
 def _service_block(source: str, service: str) -> str:
     match = re.search(
-        rf"(?ms)^  {re.escape(service)}:\\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\\n|^networks:|\\Z)",
+        rf"(?ms)^  {re.escape(service)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|^networks:|\Z)",
         source,
     )
     assert match, f"Compose overlay is missing service {service!r}."
@@ -25,11 +25,11 @@ def _service_block(source: str, service: str) -> str:
 
 def test_dedicated_origin_caddy_site_is_separate_and_routes_only_to_aav():
     source = (DEPLOY / "caddy-dedicated-origin.caddy").read_text()
-    assert re.search(r"(?m)^aav\\.softwareequality\\.com\\s*\\{", source)
-    assert re.search(r"(?m)^\\s*reverse_proxy aav-web:8080\\s*$", source)
+    assert re.search(r"(?m)^aav\.softwareequality\.com\s*\{", source)
+    assert re.search(r"(?m)^\s*reverse_proxy aav-web:8080\s*$", source)
     assert "api.softwareequality.com" not in source
     assert "business-ai-manager" not in source.lower()
-    assert re.search(r"(?m)^\\s*max_size 110MB\\s*$", source)
+    assert re.search(r"(?m)^\s*max_size 110MB\s*$", source)
 
 
 def test_dedicated_origin_overlay_overrides_backend_and_static_frontend_together():
@@ -38,25 +38,25 @@ def test_dedicated_origin_overlay_overrides_backend_and_static_frontend_together
     web = _service_block(source, "web")
 
     assert re.search(
-        r"(?m)^\\s*AAV_PUBLIC_BASE_URL:\\s*https://aav\\.softwareequality\\.com\\s*$",
+        r"(?m)^\s*AAV_PUBLIC_BASE_URL:\s*https://aav\.softwareequality\.com\s*$",
         control_plane,
     )
-    assert re.search(r"(?m)^\\s*NEXT_PUBLIC_BASE_PATH:\\s*[\"']?[\"']?\\s*$", web)
-    assert re.search(r"(?m)^\\s*NEXT_PUBLIC_API_BASE:\\s*[\"']/api[\"']\\s*$", web)
+    assert re.search(r'(?m)^\s*NEXT_PUBLIC_BASE_PATH:\s*""\s*$', web)
+    assert re.search(r'(?m)^\s*NEXT_PUBLIC_API_BASE:\s*"/api"\s*$', web)
 
 
 def test_dedicated_origin_upstream_matches_cohost_proxy_network_alias():
     caddy = (DEPLOY / "caddy-dedicated-origin.caddy").read_text()
     cohost = (DEPLOY / "compose.cohost.yml").read_text()
-    assert re.search(r"(?m)^\\s*reverse_proxy aav-web:8080\\s*$", caddy)
-    assert re.search(r"(?ms)^      proxy:\\n        aliases:\\s*\\[aav-web\\]", cohost)
+    assert re.search(r"(?m)^\s*reverse_proxy aav-web:8080\s*$", caddy)
+    assert re.search(r"(?ms)^      proxy:\n        aliases:\s*\[aav-web\]", cohost)
 
 
 def test_dedicated_origin_keeps_existing_path_based_dockerfile_defaults():
     dockerfile = (AAV_ROOT / "web" / "Dockerfile").read_text()
-    assert re.search(r"(?m)^ARG NEXT_PUBLIC_BASE_PATH=/apps/agentic-antivirus\\s*$", dockerfile)
+    assert re.search(r"(?m)^ARG NEXT_PUBLIC_BASE_PATH=/apps/agentic-antivirus\s*$", dockerfile)
     assert re.search(
-        r"(?m)^ARG NEXT_PUBLIC_API_BASE=/apps/agentic-antivirus/api\\s*$",
+        r"(?m)^ARG NEXT_PUBLIC_API_BASE=/apps/agentic-antivirus/api\s*$",
         dockerfile,
     )
 
