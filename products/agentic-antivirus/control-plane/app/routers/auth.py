@@ -327,7 +327,13 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
     if not g_csrf_token or not csrf_cookie or g_csrf_token != csrf_cookie:
         raise HTTPException(400, "missing or mismatched CSRF token")
     sess = _oidc_exchange(credential, organisation="", locale="en")
-    page = _HANDOFF_HTML.format(token=json.dumps(sess["access_token"]).replace("<", "\\u003c"))
+    # AAV_PUBLIC_BASE_URL includes the app mount path (not just the origin). Serialize it as a
+    # JavaScript string so the handoff never falls back to the shared host's root/BAM routes.
+    app_base = json.dumps(settings.public_base_url.rstrip("/")).replace("<", "\\u003c")
+    page = _HANDOFF_HTML.format(
+        token=json.dumps(sess["access_token"]).replace("<", "\\u003c"),
+        app_base=app_base,
+    )
     return HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
                                        "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
