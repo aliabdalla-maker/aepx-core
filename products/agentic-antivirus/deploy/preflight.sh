@@ -76,13 +76,20 @@ TOTAL=$((BV + BOOT))
 [ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB across tenancy $TENANCY; Always Free allows 200 GB total and this plan needs 50 GB"
 echo "5/7 tenancy-wide storage in $REGION: ${TOTAL} GB (block: ${BV} GB, boot: ${BOOT} GB; plan adds at most 50 GB boot volume)"
 
-LBS=$(oci lb load-balancer list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --query 'length(data)' --raw-output 2>/dev/null || echo 0)
-echo "6/7 existing load balancers: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
+LBS_JSON=$(oci lb load-balancer list --region "$REGION" --compartment-id "$TENANCY" \
+  --compartment-id-in-subtree true --all --output json) \
+  || fail "cannot inventory load balancers across the tenancy in $REGION"
+LBS=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data",[])))' <<<"$LBS_JSON") \
+  || fail "cannot calculate load-balancer inventory"
+echo "6/7 existing load balancers across tenancy: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
 
-oci compute instance list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" \
+oci compute instance list --region "$REGION" --compartment-id "$TENANCY" --compartment-id-in-subtree true --all \
   --query 'data[?"lifecycle-state"==`RUNNING`].{name:"display-name",shape:shape,ocpus:"shape-config".ocpus,memory:"shape-config"."memory-in-gbs"}' --output table
-NONFREE=$(oci compute instance list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" \
-  --query 'length(data[?"lifecycle-state"==`RUNNING` && shape!=`VM.Standard.A1.Flex` && shape!=`VM.Standard.E2.1.Micro`])' --raw-output)
+INSTANCES_JSON=$(oci compute instance list --region "$REGION" --compartment-id "$TENANCY" \
+  --compartment-id-in-subtree true --all --output json) \
+  || fail "cannot inventory compute instances across the tenancy in $REGION"
+NONFREE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING" and i.get("shape") not in ("VM.Standard.A1.Flex","VM.Standard.E2.1.Micro")))' <<<"$INSTANCES_JSON") \
+  || fail "cannot calculate compute inventory"
 [ "$NONFREE" = "0" ] || fail "compartment runs $NONFREE non-Always-Free instance(s); review costs before continuing"
 echo "7/7 no paid compute in the compartment"
 if [ -n "${AAV_INSTANCE_OCID:-}" ]; then
