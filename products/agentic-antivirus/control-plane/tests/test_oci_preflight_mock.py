@@ -47,10 +47,17 @@ def _docker_available() -> bool:
         return False
 
 
-pytestmark = pytest.mark.skipif(
+# Only a scenario that runs preflight.sh all the way through to its *last* line (guard.py, a
+# `docker compose config` check) needs a reachable Docker Engine. Every "fails closed" scenario
+# below makes preflight.sh exit before it ever gets there -- applying this skip at module level
+# (as a bare `pytestmark`) used to also skip those, hiding real, Docker-independent regression
+# coverage (including the headline fail-closed defect this PR exists to fix) any time Docker
+# wasn't reachable. Apply it only to the specific tests that actually expect a `returncode == 0`
+# / "PREFLIGHT PASSED" success, i.e. the ones that genuinely reach guard.py.
+needs_docker = pytest.mark.skipif(
     not _docker_available(),
-    reason="BLOCKED: preflight.sh's final guard.py step needs a reachable Docker Engine "
-           "(docker compose config); no Docker daemon is reachable in this environment right now.",
+    reason="BLOCKED: this scenario runs preflight.sh all the way to its final guard.py step, which "
+           "needs a reachable Docker Engine (docker compose config); none is reachable right now.",
 )
 
 
@@ -143,6 +150,7 @@ def run_preflight(scenario: dict, mock_oci_path: Path, tmp_path: Path, *, extra_
 
 # --- Happy path + totals (proves no double-counting, every compartment/AD actually reached) -----
 
+@needs_docker
 def test_happy_path_passes_and_reports_the_hand_computed_tenancy_wide_total(mock_oci_path, tmp_path):
     result = run_preflight(base_scenario(), mock_oci_path, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -151,6 +159,7 @@ def test_happy_path_passes_and_reports_the_hand_computed_tenancy_wide_total(mock
     assert "tenancy-wide storage in uk-london-1: 50 GB (block: 15 GB, boot: 35 GB" in result.stdout
 
 
+@needs_docker
 def test_inactive_compartment_is_never_queried_for_resources(mock_oci_path, tmp_path):
     """DELETED-state compartments returned by iam.compartment.list must be excluded from every
     resource query, not merely from the final count. Proven here, not just asserted, by making
@@ -168,6 +177,7 @@ def test_inactive_compartment_is_never_queried_for_resources(mock_oci_path, tmp_
     assert "PREFLIGHT PASSED" in result.stdout
 
 
+@needs_docker
 def test_duplicate_compartment_ids_in_the_tree_are_not_double_counted(mock_oci_path, tmp_path):
     """dict.fromkeys() in preflight.sh's compartment-id parsing is what dedupes a compartment that
     the IAM API happens to list more than once. This proves the storage total does not change
@@ -187,6 +197,7 @@ def test_duplicate_compartment_ids_in_the_tree_are_not_double_counted(mock_oci_p
         "queried (and counted) once per *listing*, not once per unique compartment")
 
 
+@needs_docker
 def test_every_non_terminated_block_volume_lifecycle_state_is_counted(mock_oci_path, tmp_path):
     """The exact defect #493 fixes: the old script counted only AVAILABLE volumes. PROVISIONING,
     RESTORING and FAULTY volumes are real, billable storage and must be counted too."""
@@ -203,6 +214,7 @@ def test_every_non_terminated_block_volume_lifecycle_state_is_counted(mock_oci_p
     assert "block: 27 GB, boot: 35 GB" in result.stdout
 
 
+@needs_docker
 def test_terminated_and_terminating_volumes_are_excluded(mock_oci_path, tmp_path):
     scenario = base_scenario()
     scenario["bv.volume.list"][CHILD_A] = [
@@ -216,6 +228,7 @@ def test_terminated_and_terminating_volumes_are_excluded(mock_oci_path, tmp_path
         "a TERMINATED/TERMINATING volume's size leaked into the total")
 
 
+@needs_docker
 def test_boot_volumes_are_summed_across_every_availability_domain(mock_oci_path, tmp_path):
     """If the script only checked one AD (the original defect), a boot volume parked in the
     *other* AD for the same compartment would silently vanish from the total."""
@@ -227,6 +240,7 @@ def test_boot_volumes_are_summed_across_every_availability_domain(mock_oci_path,
     assert "block: 15 GB, boot: 75 GB" in result.stdout
 
 
+@needs_docker
 def test_an_empty_compartment_tree_still_inventories_the_tenancy_root(mock_oci_path, tmp_path):
     """Pagination/empty-response handling: iam.compartment.list returning zero child compartments
     must not crash the parser or silently skip the tenancy root itself."""
@@ -337,6 +351,7 @@ def test_fails_when_a_non_free_instance_is_running_in_any_compartment_not_only_t
 
 # --- Tenancy resolution (the other defect #493 fixes) --------------------------------------------
 
+@needs_docker
 def test_tenancy_is_resolved_from_the_oci_cli_config_file_when_no_env_var_is_set(mock_oci_path, tmp_path):
     """Covers the awk-based [profile] section parser directly, not just the env-var shortcut every
     other test in this file uses. A wrong resolution would ask the mock for data keyed to the
