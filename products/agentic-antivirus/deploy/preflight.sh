@@ -71,7 +71,7 @@ while IFS= read -r volume_ad; do
   AD_BOOT=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BOOT_JSON") \
     || fail "cannot calculate boot-volume storage in $volume_ad"
   BOOT=$((BOOT + AD_BOOT))
-done < <(python3 -c 'import json,sys; print("\\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON")
+done < <(python3 -c 'import json,sys; print("\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON")
 TOTAL=$((BV + BOOT))
 [ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB across tenancy $TENANCY; Always Free allows 200 GB total and this plan needs 50 GB"
 echo "5/7 tenancy-wide storage in $REGION: ${TOTAL} GB (block: ${BV} GB, boot: ${BOOT} GB; plan adds at most 50 GB boot volume)"
