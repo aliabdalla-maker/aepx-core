@@ -38,6 +38,8 @@ INACTIVE_CHILD = "ocid1.compartment.oc1..aaaaaaaadeletedchild"
 REGION = "uk-london-1"
 AD1 = "abcd:UK-LONDON-1-AD-1"
 AD2 = "abcd:UK-LONDON-1-AD-2"
+OBJECT_STORE_BUCKET = "aav-backups-bucket"
+OBJECT_STORE_NAMESPACE = "axquporirqz"
 
 
 def _docker_available() -> bool:
@@ -92,6 +94,10 @@ def base_scenario() -> dict:
         },
         "lb.load-balancer.list": {TENANCY: [], TARGET_COMPARTMENT: [], CHILD_A: [], CHILD_B: []},
         "compute.instance.list": {TENANCY: [], TARGET_COMPARTMENT: [], CHILD_A: [], CHILD_B: []},
+        # Only consulted when AAV_OBJECT_STORE_BUCKET is set in the test's extra_env (see the
+        # object-storage tests below) -- preflight.sh skips this check entirely otherwise.
+        "os.ns.get": {"default": OBJECT_STORE_NAMESPACE},
+        "os.bucket.get": {"default": {"name": OBJECT_STORE_BUCKET, "namespace": OBJECT_STORE_NAMESPACE}},
     }
     # Expected totals with this base scenario: BV = 10 + 5 = 15 GB (tenancy/target empty, inactive
     # child never queried). BOOT = 20 + 15 = 35 GB. TOTAL = 50 GB (<= 150, passes).
@@ -376,3 +382,45 @@ def test_fails_closed_when_tenancy_cannot_be_resolved_at_all(mock_oci_path, tmp_
     )
     assert result.returncode != 0
     assert "cannot resolve tenancy OCID" in (result.stdout + result.stderr)
+
+
+# --- Object Storage backup-bucket reachability (optional, gated on AAV_OBJECT_STORE_BUCKET) ------
+
+def test_object_storage_bucket_check_is_skipped_when_not_configured(mock_oci_path, tmp_path):
+    """backup.sh only attempts an off-VM copy when AAV_OBJECT_STORE_BUCKET is set, so preflight.sh
+    must not require it either -- the base scenario never sets it, and every other test in this
+    file relies on that to still pass."""
+    result = run_preflight(base_scenario(), mock_oci_path, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "optional: skipped Object Storage bucket check" in result.stdout
+
+
+def test_object_storage_bucket_is_verified_when_configured(mock_oci_path, tmp_path):
+    result = run_preflight(base_scenario(), mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"optional: Object Storage bucket {OBJECT_STORE_BUCKET} verified in namespace {OBJECT_STORE_NAMESPACE}" \
+        in result.stdout
+
+
+def test_fails_closed_when_the_configured_object_storage_bucket_is_unreachable(mock_oci_path, tmp_path):
+    """The exact gap this check closes: before it existed, a misconfigured or inaccessible backup
+    bucket was never noticed until backup.sh's own off-VM copy step failed (logged as a WARNING,
+    not a stop) -- possibly long after deployment. preflight.sh must catch this up front instead."""
+    scenario = base_scenario()
+    scenario["os.bucket.get"]["default"] = "__fail__"
+    result = run_preflight(scenario, mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode != 0
+    assert "PREFLIGHT PASSED" not in result.stdout
+    assert f"STOP: cannot access configured Object Storage bucket {OBJECT_STORE_BUCKET}" in (
+        result.stdout + result.stderr)
+
+
+def test_fails_closed_when_the_object_storage_namespace_cannot_be_resolved(mock_oci_path, tmp_path):
+    scenario = base_scenario()
+    scenario["os.ns.get"]["default"] = "__fail__"
+    result = run_preflight(scenario, mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode != 0
+    assert "STOP: cannot resolve the Object Storage namespace" in (result.stdout + result.stderr)
