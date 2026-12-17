@@ -84,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
-        with: { node-version: "22", cache: npm, cache-dependency-path: "${{ env.P }}/web/package-lock.json" }
+        with: { node-version: "22", cache: npm, cache-dependency-path: "${{ env.P }}/web/package-lockjson" }
       - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - run: cd $P/web && npm ci && npx tsc --noEmit && npx vitest run && npx next build
@@ -177,6 +177,14 @@ jobs:
 
   kernel-macos:
     # B-04: builds the Endpoint Security client (universal). Running it needs Apple's ES entitlement.
+    # If this job (or `ios` below) shows "Cancelled" with an annotation like "The job was not
+    # acquired by Runner... even after multiple attempts", that is GitHub's own hosted
+    # macos-latest/arm64 runner pool failing to provision -- confirmed by reading the run's own
+    # annotations, not inferred. It is not caused by this file's concurrency/cancel-in-progress
+    # setting (which only cancels a run superseded by a newer push to the same ref, never an
+    # unsuperseded in-flight run) and it is not evidence of a code or test failure. The only
+    # resolution is re-running the job from the Actions UI; do not treat "Cancelled" here as
+    # "Failed" when reading check results.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -214,6 +222,8 @@ jobs:
         with: { name: aav-android-aab, path: "${{ env.P }}/clients/android/app/build/outputs/bundle/release/*.aab" }
 
   ios:
+    # See the note on the kernel-macos job above: a "Cancelled" conclusion here is typically
+    # GitHub's hosted macOS runner pool failing to provision, not a build or test failure.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
