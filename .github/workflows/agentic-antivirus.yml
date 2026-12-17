@@ -84,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
-        with: { node-version: "22", cache: npm, cache-dependency-path: "${{ env.P }}/web/package-lockjson" }
+        with: { node-version: "22", cache: npm, cache-dependency-path: "${{ env.P }}/web/package-lock.json" }
       - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - run: cd $P/web && npm ci && npx tsc --noEmit && npx vitest run && npx next build
