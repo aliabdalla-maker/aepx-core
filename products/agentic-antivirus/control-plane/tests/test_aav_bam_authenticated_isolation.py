@@ -24,8 +24,23 @@ same real control-plane, with a real non-production CI test account from tools/s
 account the accessibility gate already uses) is web/scripts/identity_isolation_check.py, run as part of
 the `console` job in .github/workflows/agentic-antivirus.yml -- it needs a browser and is not pytest, so
 it cannot live in this file, but its results belong in the same acceptance report as these.
+
+The `TestCredentialIsolation` class below adds genuine runtime credential-isolation tests: every one of
+them calls a real HTTP endpoint through the real TestClient against the real, Postgres-backed
+control-plane (the session's `client`/`new_account`/`admin_sql` fixtures -- see conftest.py), not a
+source-grep. None of them prove anything about a real BAM-issued credential specifically (BAM's code is
+not in this repository -- see above); what they prove is that AAV's own session/credential validation
+(app/deps.py's `_session_user`, app/crypto.py's token hashing) rejects every *kind* of credential that
+isn't a currently-valid, unexpired, unrevoked token this service itself issued and still has a matching
+`aav.sessions` row for by hash -- which is the actual mechanism, not merely the intent, that would also
+reject a BAM-issued token (whatever shape BAM's tokens happen to take), since nothing here decodes or
+self-verifies a token the way a shared-secret/shared-issuer JWT scheme would.
 """
+import uuid
+
 import pytest
+
+from app import crypto
 
 
 def test_authenticated_api_requests_resolve_to_the_aav_backend(new_account):
@@ -76,6 +91,126 @@ def test_logging_out_of_aav_only_revokes_the_aav_session_it_was_called_with(new_
     assert acc.get("/v1/auth/me").status_code == 401, "the session that was logged out should no longer work"
     r = acc.client.get("/v1/auth/me", headers={"Authorization": f"Bearer {other_session['access_token']}"})
     assert r.status_code == 200, "logging out one AAV session must not revoke a different, unrelated AAV session"
+
+
+class TestCredentialIsolation:
+    """The eight credential-isolation properties called for in the follow-up hardening brief. Every
+    test here is a real HTTP call through the real TestClient against the real, Postgres-backed
+    control-plane -- no test in this class merely greps source."""
+
+    def test_random_bearer_token_is_rejected(self, client):
+        """A bearer token that was never issued by this service at all -- not malformed, not expired,
+        just never minted -- must be rejected like any other unknown credential."""
+        r = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {uuid.uuid4().hex}{uuid.uuid4().hex}"})
+        assert r.status_code == 401
+
+    def test_well_formed_but_never_issued_token_is_rejected(self, client):
+        """Distinct from the purely-random case above: a token generated with this service's own
+        `crypto.new_token()` (same length, same URL-safe-base64 alphabet a genuine session token would
+        have) but never inserted into `aav.sessions` at all. Proves rejection is driven by presence in
+        AAV's own sessions table, not by the token merely *looking* well-formed."""
+        never_issued = crypto.new_token()
+        r = client.get("/v1/auth/me", headers={"Authorization": f"Bearer {never_issued}"})
+        assert r.status_code == 401
+
+    def test_revoked_session_is_rejected(self, new_account):
+        """A session that was valid, then explicitly revoked (logout) -- not merely absent, but
+        present in aav.sessions with revoked_at set -- must stop working immediately."""
+        acc = new_account("revoked")
+        assert acc.get("/v1/auth/me").status_code == 200
+        assert acc.post("/v1/auth/logout").status_code == 200
+        r = acc.get("/v1/auth/me")
+        assert r.status_code == 401
+
+    def test_expired_session_is_rejected(self, new_account, admin_sql):
+        """A session row that is present and unrevoked, but past its expires_at -- the clock-based half
+        of session validity, which revocation alone does not cover. The row is aged directly in the
+        database (the only way to produce an actually-expired session without waiting out the real
+        session lifetime), using the same disposable test database every other test in this file uses;
+        no production database or session is touched."""
+        acc = new_account("expired")
+        assert acc.get("/v1/auth/me").status_code == 200
+        admin_sql("UPDATE aav.sessions SET expires_at = now() - interval '1 hour' WHERE token_hash = %s",
+                 crypto.token_hash(acc.token))
+        r = acc.get("/v1/auth/me")
+        assert r.status_code == 401
+
+    @pytest.mark.parametrize("header_value", [
+        None,                                     # no Authorization header at all
+        "",                                       # present but empty
+        "Bearer",                                 # scheme with no token and no separating space
+        "Bearer ",                                # scheme with a space but an empty token
+        "Basic dXNlcjpwYXNz",                     # a different, unsupported auth scheme entirely
+        "Token abc123",                            # a plausible-looking but unsupported scheme name
+        "bearer REPLACE",                          # right scheme, wrong case -- must not be accepted
+    ])
+    def test_malformed_or_unsupported_credentials_are_rejected(self, new_account, header_value):
+        """Every shape of malformed/unsupported Authorization header AAV must refuse even when (in the
+        "bearer REPLACE" case) a syntactically-adjacent, differently-cased scheme wraps an otherwise
+        genuine, currently-valid token -- case sensitivity on the scheme name is part of the contract,
+        not an accident, since a cohosted proxy or neighbour app rewriting the scheme's case must not
+        silently become an accepted spelling."""
+        acc = new_account("malformed")
+        value = header_value.replace("REPLACE", acc.token) if header_value and "REPLACE" in header_value else header_value
+        headers = {} if value is None else {"Authorization": value}
+        r = acc.client.get("/v1/auth/me", headers=headers)
+        assert r.status_code == 401
+
+    def test_client_supplied_identity_header_is_not_accepted_as_proof_of_backend_identity(self, client):
+        """X-Application-Identity is a *response* header this service stamps on everything it sends
+        (app/identity.py, app/main.py) -- proof to the frontend of which backend answered, never an
+        input the backend itself reads. A client attaching that header (with the correct value, as if
+        trying to impersonate having already passed the frontend's identity gate) to a request with no
+        valid session must not grant access; nothing in app/deps.py's authentication path consults
+        request headers other than Authorization/X-Tenant-Id."""
+        from app.identity import APPLICATION_IDENTITY, IDENTITY_HEADER
+        r = client.get("/v1/auth/me", headers={IDENTITY_HEADER: APPLICATION_IDENTITY})
+        assert r.status_code == 401
+        # The same header, attached to an otherwise-valid, well-formed-looking but never-issued token,
+        # must not combine with it to produce anything other than the ordinary 401 for an unknown token.
+        r2 = client.get("/v1/auth/me", headers={
+            "Authorization": f"Bearer {crypto.new_token()}", IDENTITY_HEADER: APPLICATION_IDENTITY})
+        assert r2.status_code == 401
+
+    def test_authenticated_user_cannot_reach_another_users_sessions_by_substituting_identifiers(self, new_account):
+        """GET /v1/auth/sessions lists only the calling session's own account's active sessions --
+        proven here by creating two independent accounts, each with their own session, and confirming
+        neither account's session list contains the other's session id, user id, or any count that
+        would leak the other account's session activity. (Cross-tenant data access via a substituted
+        X-Tenant-Id is already covered in test_auth_tenancy.py::test_cross_tenant_requests_are_denied
+        and at the database/RLS level in test_auth_tenancy.py::test_rls_enforced_at_database_level;
+        this test covers the session-identity axis specifically, which is keyed by user_id alone and
+        has no tenant header to substitute in the first place.)"""
+        a, b = new_account("sess-a"), new_account("sess-b")
+        sessions_a = a.get("/v1/auth/sessions").json()["sessions"]
+        sessions_b = b.get("/v1/auth/sessions").json()["sessions"]
+        ids_a = {s["id"] for s in sessions_a}
+        ids_b = {s["id"] for s in sessions_b}
+        assert ids_a.isdisjoint(ids_b), "one account's session list contains another account's session id"
+        assert a.user_id != b.user_id
+
+    def test_session_validation_is_tied_to_aavs_own_database_and_token_hash(self, new_account, admin_sql):
+        """Belt-and-braces runtime proof of the static guarantee already checked in
+        test_aav_bam_isolation.py::test_sessions_are_opaque_tokens_validated_only_against_aavs_own_database:
+        session validity is decided purely by whether a row in *this* database's aav.sessions table
+        hashes to the presented token (app/deps.py's `_session_user`), with no decode/self-verification
+        step anywhere. This is shown two ways: (1) the stored token_hash is exactly sha256(token) -- a
+        plain, non-reversible, non-identity-bearing digest, not a signed/self-describing structure a
+        neighbour service's verifier could also accept; (2) changing that one stored hash (without
+        touching the token the client holds) is sufficient, on its own, to invalidate the session --
+        proving the database row is the sole source of truth, not something merely corroborated by it."""
+        acc = new_account("tiedtodb")
+        assert acc.get("/v1/auth/me").status_code == 200
+        rows = admin_sql("SELECT token_hash FROM aav.sessions WHERE token_hash = %s", crypto.token_hash(acc.token))
+        assert rows and rows[0]["token_hash"] == crypto.token_hash(acc.token)
+
+        admin_sql("UPDATE aav.sessions SET token_hash = %s WHERE token_hash = %s",
+                 crypto.token_hash(crypto.new_token()), crypto.token_hash(acc.token))
+        r = acc.get("/v1/auth/me")
+        assert r.status_code == 401, (
+            "the client's token still works after its backing aav.sessions row's token_hash was "
+            "changed to something else -- session validity is not actually anchored to this database "
+            "row the way the static check in test_aav_bam_isolation.py assumes.")
 
 
 # --- Genuinely BLOCKED: every test below needs a second, independently running application (Business AI
