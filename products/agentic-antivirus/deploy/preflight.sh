@@ -34,7 +34,8 @@ oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data.i
   || fail "tenancy is not subscribed to $REGION"
 echo "1/7 region $REGION and compartment verified"
 
-AD=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --query 'data[0].name' --raw-output)
+AD=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --query 'data[0].name' --raw-output) \
+  || fail "cannot list availability domains for $REGION"
 oci compute shape list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --availability-domain "$AD" \
   --query "data[?shape=='VM.Standard.A1.Flex'].shape | [0]" --raw-output | grep -q VM.Standard.A1.Flex \
   || fail "VM.Standard.A1.Flex not offered in $AD"
