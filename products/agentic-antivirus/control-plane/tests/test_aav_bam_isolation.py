@@ -20,9 +20,22 @@ the authenticated, browser-level identity-gate checks against a real running sta
 (web/scripts/identity_isolation_check.py, run in the `console` CI job) -- those need a browser and a live
 backend and so cannot be pytest here; see test_aav_bam_authenticated_isolation.py for what remains BLOCKED
 without a live Business AI Manager instance to test against.
+
+The Caddy/Compose routing checks below call into _cohost_config_validators.py's pure functions rather
+than inlining their own regexes -- see test_aav_bam_config_mutations.py, which proves those same
+functions actually reject each of a specific set of broken configurations rather than merely matching
+today's files (a check that only ever ran against one known-good input can't tell you whether it would
+catch a real regression).
 """
 import re
 from pathlib import Path
+
+from _cohost_config_validators import (
+    ConfigValidationError,
+    validate_caddy_snippet,
+    validate_proxy_network_declared,
+    validate_route_alignment,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 AAV_ROOT = REPO_ROOT / "products" / "agentic-antivirus"
@@ -66,38 +79,20 @@ def test_web_build_is_pinned_to_the_aav_path_prefix():
         f"web/Dockerfile's NEXT_PUBLIC_API_BASE ({api_base!r}) references BAM.")
 
 
-def _handle_path_block(snippet: str) -> str:
-    m = re.search(r"handle_path /apps/agentic-antivirus/\*\s*\{(.*?)\n\}", snippet, re.DOTALL)
-    assert m, (
-        "no `handle_path /apps/agentic-antivirus/* { ... }` block found -- either this route no "
-        "longer uses handle_path (losing its exact, non-fallthrough match against a neighbour app's "
-        "catch-all), or it was removed/renamed entirely.")
-    return m.group(1)
-
-
 def test_caddy_snippet_routes_the_aav_prefix_exclusively_to_aav_and_nothing_else():
     """`handle_path` is Caddy's exact, first-match, non-fallthrough directive -- that is what makes
-    this route immune to a catch-all elsewhere in the shared Caddyfile. The check below requires the
-    `reverse_proxy aav-web:8080` line to appear *inside* the `handle_path /apps/agentic-antivirus/*`
+    this route immune to a catch-all elsewhere in the shared Caddyfile. validate_caddy_snippet requires
+    the `reverse_proxy aav-web:8080` line to appear *inside* the `handle_path /apps/agentic-antivirus/*`
     block specifically (not merely somewhere in the file), and requires that block to contain no other
-    `reverse_proxy`/`handle`/`handle_path` directive that could point part of this prefix elsewhere.
+    `reverse_proxy`/`handle`/`handle_path` directive that could point part of this prefix elsewhere, and
+    that the file names nothing containing "bam". See test_aav_bam_config_mutations.py for proof this
+    validator actually rejects each of those ways the file could go wrong.
     """
     snippet = (AAV_ROOT / "deploy" / "caddy-cohost.caddy").read_text()
-    block = _handle_path_block(snippet)
-
-    assert re.search(r"^\s*reverse_proxy aav-web:8080\s*$", block, re.MULTILINE), (
-        "the handle_path block for /apps/agentic-antivirus/* does not reverse_proxy to aav-web:8080 "
-        "-- confirm this still points at AAV's own container, not a neighbour app's, and that the "
-        "directive lives inside this block rather than elsewhere in the file.")
-
-    other_targets = re.findall(r"reverse_proxy\s+(\S+)", block)
-    assert other_targets == ["aav-web:8080"], (
-        f"the /apps/agentic-antivirus/* block proxies to more than one upstream ({other_targets}) -- "
-        "it should route exclusively to aav-web:8080.")
-
-    assert "bam" not in snippet.lower(), (
-        "the AAV Caddy snippet now references something containing 'bam' -- AAV's own proxy "
-        "configuration should never need to name its neighbour app.")
+    try:
+        validate_caddy_snippet(snippet)
+    except ConfigValidationError as e:
+        raise AssertionError(str(e)) from e
 
 
 def test_caddy_upstream_matches_the_compose_network_alias_the_web_container_actually_joins():
@@ -107,25 +102,32 @@ def test_caddy_upstream_matches_the_compose_network_alias_the_web_container_actu
     this suite did) would miss. If compose.cohost.yml's proxy-network alias for `web` were ever
     renamed without updating the Caddy snippet to match (or vice versa), the route would silently stop
     resolving -- the kind of drift that section 6 ("not just the existence of one Caddy directive")
-    calls out specifically. This also confirms `web` joins the shared proxy network under that alias
-    and nothing else, so no second container could claim the same name.
+    calls out specifically. validate_route_alignment also confirms `web` joins the shared proxy network
+    under that alias and nothing else, so no second container could claim the same name, and no
+    unreviewed extra alias is reachable as `web` on the shared network.
     """
-    caddy_block = _handle_path_block((AAV_ROOT / "deploy" / "caddy-cohost.caddy").read_text())
-    caddy_targets = re.findall(r"reverse_proxy\s+(\S+)", caddy_block)
-    assert len(caddy_targets) == 1, f"expected exactly one reverse_proxy target in the handle_path block, found {caddy_targets}"
-    caddy_host, _, caddy_port = caddy_targets[0].partition(":")
+    caddy_src = (AAV_ROOT / "deploy" / "caddy-cohost.caddy").read_text()
+    compose_src = (AAV_ROOT / "deploy" / "compose.cohost.yml").read_text()
+    try:
+        validate_route_alignment(caddy_src, compose_src)
+    except ConfigValidationError as e:
+        raise AssertionError(str(e)) from e
 
-    compose = (AAV_ROOT / "deploy" / "compose.cohost.yml").read_text()
-    m = re.search(r"^\s*web:\s*\n(?:.*\n)*?^\s*proxy:\s*\n\s*aliases:\s*\[([^\]]*)\]", compose, re.MULTILINE)
-    assert m, (
-        "compose.cohost.yml's `web` service no longer declares a `proxy: aliases: [...]` entry -- "
-        "confirm it still joins the shared reverse-proxy network under an explicit alias (rather than, "
-        "say, its Compose-generated default name, which the Caddy snippet does not reference).")
-    aliases = [a.strip() for a in m.group(1).split(",") if a.strip()]
-    assert aliases == [caddy_host], (
-        f"compose.cohost.yml's `web` service joins the proxy network as {aliases!r}, but the Caddy "
-        f"snippet routes /apps/agentic-antivirus/* to {caddy_host!r} -- these two files have drifted "
-        "apart and the route would not actually resolve to AAV's web container.")
+
+def test_compose_joins_the_real_shared_external_proxy_network_not_a_private_one():
+    """Compose silently creating its own private `proxy` network (because `external: true` or the
+    `AAV_PROXY_NETWORK`-sourced name was dropped) would still satisfy
+    test_caddy_upstream_matches_the_compose_network_alias_the_web_container_actually_joins above (the
+    alias name would still match) while leaving `web` on a network the host's real Caddy instance
+    cannot reach at all -- a failure mode invisible to that test and to a local `docker compose up`
+    that happens to still succeed. validate_proxy_network_declared checks the network declaration
+    itself, not just the alias.
+    """
+    compose_src = (AAV_ROOT / "deploy" / "compose.cohost.yml").read_text()
+    try:
+        validate_proxy_network_declared(compose_src)
+    except ConfigValidationError as e:
+        raise AssertionError(str(e)) from e
 
 
 def test_oidc_settings_are_sourced_from_aav_specific_environment_variables_and_are_actually_enforced():
