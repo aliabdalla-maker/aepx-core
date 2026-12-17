@@ -23,11 +23,21 @@ def _service_block(source: str, service: str) -> str:
     return match.group("body")
 
 
+def _strip_comments(source: str) -> str:
+    """Drop whole-line `#` comments before checking for a hostname/directive. The Caddy file's own
+    explanatory comment legitimately names api.softwareequality.com (to say this is a separate site
+    block, not nested inside it) -- a bare substring check over the raw file would fail on that
+    prose even though no directive here actually routes to or references the old host."""
+    return "\n".join(line for line in source.splitlines() if not line.strip().startswith("#"))
+
+
 def test_dedicated_origin_caddy_site_is_separate_and_routes_only_to_aav():
     source = (DEPLOY / "caddy-dedicated-origin.caddy").read_text()
     assert re.search(r"(?m)^aav\.softwareequality\.com\s*\{", source)
     assert re.search(r"(?m)^\s*reverse_proxy aav-web:8080\s*$", source)
-    assert "api.softwareequality.com" not in source
+    assert "api.softwareequality.com" not in _strip_comments(source), (
+        "a non-comment line in caddy-dedicated-origin.caddy references api.softwareequality.com -- "
+        "this file must define a fully separate site block, never route into the existing shared site.")
     assert "business-ai-manager" not in source.lower()
     assert re.search(r"(?m)^\s*max_size 110MB\s*$", source)
 
