@@ -13,14 +13,29 @@ REGION="${AAV_OCI_REGION:-uk-london-1}"
 fail() { echo "STOP: $*" >&2; exit 1; }
 command -v oci >/dev/null || fail "OCI CLI not available"
 [ -n "${AAV_COMPARTMENT_OCID:-}" ] || fail "AAV_COMPARTMENT_OCID not set (register PRJ-31)"
-TENANCY=$(oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data."compartment-id"' --raw-output 2>/dev/null) \
-  || fail "cannot read the compartment: authenticate and check the OCID"
-TENANCY=${TENANCY:-$AAV_COMPARTMENT_OCID}  # the compartment given may already be the tenancy/root (no sub-compartments)
+# Resolve the tenancy from the active OCI CLI profile, not the target compartment's
+# parent. The latter is only the tenancy for a direct child and is wrong for nested compartments.
+PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
+CONFIG="${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}"
+TENANCY="${OCI_TENANCY_OCID:-${OCI_CLI_TENANCY:-}}"
+if [ -z "$TENANCY" ] && [ -r "$CONFIG" ]; then
+  TENANCY=$(awk -v section="[$PROFILE]" '
+    $0 == section { in_profile=1; next }
+    /^\[/ { in_profile=0 }
+    in_profile && /^tenancy[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, ""); gsub(/[[:space:]]/, ""); print; exit
+    }
+  ' "$CONFIG")
+fi
+[[ "$TENANCY" == ocid1.tenancy.* ]] || fail "cannot resolve tenancy OCID from OCI_TENANCY_OCID or active OCI CLI profile ($PROFILE)"
+oci iam compartment get --compartment-id "$AAV_COMPARTMENT_OCID" --query 'data.id' --raw-output >/dev/null 2>&1 \
+  || fail "cannot read target compartment: authenticate and check AAV_COMPARTMENT_OCID"
 [ "$(oci iam region-subscription list --query "data[?\"region-name\"=='$REGION'] | length(@)" --raw-output)" = "1" ] \
   || fail "tenancy is not subscribed to $REGION"
 echo "1/7 region $REGION and compartment verified"
 
-AD=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --query 'data[0].name' --raw-output)
+AD=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --query 'data[0].name' --raw-output) \
+  || fail "cannot list availability domains for $REGION"
 oci compute shape list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --availability-domain "$AD" \
   --query "data[?shape=='VM.Standard.A1.Flex'].shape | [0]" --raw-output | grep -q VM.Standard.A1.Flex \
   || fail "VM.Standard.A1.Flex not offered in $AD"
@@ -38,21 +53,73 @@ IMG=$(oci compute image list --region "$REGION" --compartment-id "$AAV_COMPARTME
 [ -n "$IMG" ] && [ "$IMG" != "null" ] || fail "no Ubuntu image compatible with A1.Flex"
 echo "4/7 image: $IMG"
 
-BV=$(oci bv volume list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --query 'sum(data[?"lifecycle-state"==`AVAILABLE`]."size-in-gbs")' --raw-output 2>/dev/null || echo 0)
-BOOT=$(oci bv boot-volume list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --availability-domain "$AD" --query 'sum(data[]."size-in-gbs")' --raw-output 2>/dev/null || echo 0)
-TOTAL=$(( ${BV%.*} + ${BOOT%.*} ))
-[ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB; Always Free allows 200 GB total and this plan needs 50 GB"
-echo "5/7 storage in use: ${TOTAL} GB (plan adds at most 50 GB boot volume)"
+# Enumerate the tenancy's complete compartment tree once. Resource list commands for
+# Block Volume, Boot Volume, Compute and Load Balancer take one compartment OCID each;
+# they do not support --compartment-id-in-subtree. Include the root tenancy explicitly.
+COMPARTMENTS_JSON=$(oci iam compartment list --compartment-id "$TENANCY" \
+  --compartment-id-in-subtree true --access-level ANY --all --output json) \
+  || fail "cannot enumerate the tenancy compartment tree"
+COMPARTMENT_IDS=$(python3 -c 'import json,sys; d=json.load(sys.stdin); ids=[sys.argv[1]]+[c["id"] for c in d.get("data",[]) if c.get("lifecycle-state")=="ACTIVE"]; print("\n".join(dict.fromkeys(ids)))' "$TENANCY" <<<"$COMPARTMENTS_JSON") \
+  || fail "cannot parse tenancy compartments"
+[ -n "$COMPARTMENT_IDS" ] || fail "tenancy compartment inventory is empty"
 
-LBS=$(oci lb load-balancer list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" --query 'length(data)' --raw-output 2>/dev/null || echo 0)
-echo "6/7 existing load balancers: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
+# Storage allowance is tenancy/region-wide, not limited to the target compartment.
+# OCI block-volume lifecycle state is separate from attachment state; count every
+# non-terminated volume, including provisioning/restoring/faulty volumes. Fail closed.
+BV=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  BV_JSON=$(oci bv volume list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory block volumes in compartment $compartment"
+  COMP_BV=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BV_JSON") \
+    || fail "cannot calculate block-volume storage in compartment $compartment"
+  BV=$((BV + COMP_BV))
+done <<<"$COMPARTMENT_IDS"
 
-oci compute instance list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" \
-  --query 'data[?"lifecycle-state"==`RUNNING`].{name:"display-name",shape:shape,ocpus:"shape-config".ocpus,memory:"shape-config"."memory-in-gbs"}' --output table
-NONFREE=$(oci compute instance list --region "$REGION" --compartment-id "$AAV_COMPARTMENT_OCID" \
-  --query 'length(data[?"lifecycle-state"==`RUNNING` && shape!=`VM.Standard.A1.Flex` && shape!=`VM.Standard.E2.1.Micro`])' --raw-output)
-[ "$NONFREE" = "0" ] || fail "compartment runs $NONFREE non-Always-Free instance(s); review costs before continuing"
-echo "7/7 no paid compute in the compartment"
+AD_JSON=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --output json) \
+  || fail "cannot list availability domains for storage inventory"
+AVAILABILITY_DOMAINS=$(python3 -c 'import json,sys; print("\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON") \
+  || fail "cannot parse availability-domain inventory"
+BOOT=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  while IFS= read -r volume_ad; do
+    [ -n "$volume_ad" ] || continue
+    BOOT_JSON=$(oci bv boot-volume list --region "$REGION" --compartment-id "$compartment" \
+      --availability-domain "$volume_ad" --all --output json) \
+      || fail "cannot inventory boot volumes in $compartment / $volume_ad"
+    AD_BOOT=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BOOT_JSON") \
+      || fail "cannot calculate boot-volume storage in $compartment / $volume_ad"
+    BOOT=$((BOOT + AD_BOOT))
+  done <<<"$AVAILABILITY_DOMAINS"
+done <<<"$COMPARTMENT_IDS"
+TOTAL=$((BV + BOOT))
+[ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB across tenancy $TENANCY; Always Free allows 200 GB total and this plan needs 50 GB"
+echo "5/7 tenancy-wide storage in $REGION: ${TOTAL} GB (block: ${BV} GB, boot: ${BOOT} GB; plan adds at most 50 GB boot volume)"
+
+LBS=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  LB_JSON=$(oci lb load-balancer list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory load balancers in compartment $compartment"
+  COMP_LBS=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data",[])))' <<<"$LB_JSON") \
+    || fail "cannot calculate load-balancer inventory"
+  LBS=$((LBS + COMP_LBS))
+done <<<"$COMPARTMENT_IDS"
+echo "6/7 existing load balancers across tenancy: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
+
+NONFREE=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  INSTANCES_JSON=$(oci compute instance list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory compute instances in compartment $compartment"
+  python3 -c 'import json,sys; d=json.load(sys.stdin); [print("   running instance: {} | {} | OCPU={} | memory={} GB".format(i.get("display-name",""),i.get("shape",""),i.get("shape-config",{}).get("ocpus",""),i.get("shape-config",{}).get("memory-in-gbs",""))) for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING"]' <<<"$INSTANCES_JSON"
+  COMP_NONFREE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING" and i.get("shape") not in ("VM.Standard.A1.Flex","VM.Standard.E2.1.Micro")))' <<<"$INSTANCES_JSON") \
+    || fail "cannot calculate compute inventory in compartment $compartment"
+  NONFREE=$((NONFREE + COMP_NONFREE))
+done <<<"$COMPARTMENT_IDS"
+[ "$NONFREE" = "0" ] || fail "tenancy runs $NONFREE non-Always-Free instance(s); review costs before continuing"
+echo "7/7 no paid compute in the tenancy"
 if [ -n "${AAV_INSTANCE_OCID:-}" ]; then
   BVID=$(oci compute boot-volume-attachment list --region "$REGION" --availability-domain "$AD" \
     --compartment-id "$AAV_COMPARTMENT_OCID" --instance-id "$AAV_INSTANCE_OCID" --query 'data[0]."boot-volume-id"' --raw-output)
