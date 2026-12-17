@@ -20,7 +20,7 @@ if ! curl -fsS -D "$TMP_DIR/headers" -o "$TMP_DIR/body" "$API_BASE/v1/auth/provi
   exit 1
 fi
 
-IDENTITY=$(awk 'tolower($1) == "x-application-identity:" { gsub("\\r", "", $2); identity=$2 } END { print identity }' "$TMP_DIR/headers")
+IDENTITY=$(awk 'tolower($1) == "x-application-identity:" { gsub(sprintf("%c", 13), "", $2); identity=$2 } END { print identity }' "$TMP_DIR/headers")
 if [ "$IDENTITY" != "agentic-antivirus-control-plane" ]; then
   echo "STOP: $API_BASE identified itself as ${IDENTITY:-<missing>}, not agentic-antivirus-control-plane." >&2
   echo "This may be a wrong upstream or an AAV/BAM reverse-proxy route mix-up; refusing to inspect its sign-in config." >&2
@@ -40,7 +40,7 @@ if [ -z "$EXPECTED_CLIENT_ID" ]; then
          "host, not just this shell's environment." >&2
     exit 1
   fi
-  echo "AAV identity verified; Google sign-in is correctly unconfigured (AAV_OIDC_CLIENT_ID unset)."
+  echo "AAV identity verified; Google sign-in is not configured (AAV_OIDC_CLIENT_ID unset)."
   exit 0
 fi
 
