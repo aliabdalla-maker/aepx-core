@@ -52,46 +52,74 @@ IMG=$(oci compute image list --region "$REGION" --compartment-id "$AAV_COMPARTME
 [ -n "$IMG" ] && [ "$IMG" != "null" ] || fail "no Ubuntu image compatible with A1.Flex"
 echo "4/7 image: $IMG"
 
+# Enumerate the tenancy's complete compartment tree once. Resource list commands for
+# Block Volume, Boot Volume, Compute and Load Balancer take one compartment OCID each;
+# they do not support --compartment-id-in-subtree. Include the root tenancy explicitly.
+COMPARTMENTS_JSON=$(oci iam compartment list --compartment-id "$TENANCY" \
+  --compartment-id-in-subtree true --access-level ANY --all --output json) \
+  || fail "cannot enumerate the tenancy compartment tree"
+COMPARTMENT_IDS=$(python3 -c 'import json,sys; d=json.load(sys.stdin); ids=[sys.argv[1]]+[c["id"] for c in d.get("data",[]) if c.get("lifecycle-state")=="ACTIVE"]; print("\\n".join(dict.fromkeys(ids)))' "$TENANCY" <<<"$COMPARTMENTS_JSON") \
+  || fail "cannot parse tenancy compartments"
+[ -n "$COMPARTMENT_IDS" ] || fail "tenancy compartment inventory is empty"
+
 # Storage allowance is tenancy/region-wide, not limited to the target compartment.
-# Include attached IN_USE volumes and paginate every list. Any failed inventory call is a
-# STOP condition: treating an OCI API/permission error as zero would produce a false-safe result.
-BV_JSON=$(oci bv volume list --region "$REGION" --compartment-id "$TENANCY" \
-  --compartment-id-in-subtree true --all --output json) \
-  || fail "cannot inventory block volumes across the tenancy in $REGION"
-BV=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BV_JSON") \
-  || fail "cannot calculate block-volume storage"
+# OCI block-volume lifecycle state is separate from attachment state; count every
+# non-terminated volume, including provisioning/restoring/faulty volumes. Fail closed.
+BV=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  BV_JSON=$(oci bv volume list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory block volumes in compartment $compartment"
+  COMP_BV=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BV_JSON") \
+    || fail "cannot calculate block-volume storage in compartment $compartment"
+  BV=$((BV + COMP_BV))
+done <<<"$COMPARTMENT_IDS"
+
 AD_JSON=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --output json) \
   || fail "cannot list availability domains for storage inventory"
+AVAILABILITY_DOMAINS=$(python3 -c 'import json,sys; print("\\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON") \
+  || fail "cannot parse availability-domain inventory"
 BOOT=0
-while IFS= read -r volume_ad; do
-  [ -n "$volume_ad" ] || continue
-  BOOT_JSON=$(oci bv boot-volume list --region "$REGION" --compartment-id "$TENANCY" \
-    --compartment-id-in-subtree true --availability-domain "$volume_ad" --all --output json) \
-    || fail "cannot inventory boot volumes in $volume_ad"
-  AD_BOOT=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BOOT_JSON") \
-    || fail "cannot calculate boot-volume storage in $volume_ad"
-  BOOT=$((BOOT + AD_BOOT))
-done < <(python3 -c 'import json,sys; print("\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON")
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  while IFS= read -r volume_ad; do
+    [ -n "$volume_ad" ] || continue
+    BOOT_JSON=$(oci bv boot-volume list --region "$REGION" --compartment-id "$compartment" \
+      --availability-domain "$volume_ad" --all --output json) \
+      || fail "cannot inventory boot volumes in $compartment / $volume_ad"
+    AD_BOOT=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(int(v.get("size-in-gbs",0)) for v in d.get("data",[]) if v.get("lifecycle-state") not in ("TERMINATED","TERMINATING")))' <<<"$BOOT_JSON") \
+      || fail "cannot calculate boot-volume storage in $compartment / $volume_ad"
+    BOOT=$((BOOT + AD_BOOT))
+  done <<<"$AVAILABILITY_DOMAINS"
+done <<<"$COMPARTMENT_IDS"
 TOTAL=$((BV + BOOT))
 [ "$TOTAL" -le 150 ] || fail "block + boot volumes already use ${TOTAL} GB across tenancy $TENANCY; Always Free allows 200 GB total and this plan needs 50 GB"
 echo "5/7 tenancy-wide storage in $REGION: ${TOTAL} GB (block: ${BV} GB, boot: ${BOOT} GB; plan adds at most 50 GB boot volume)"
 
-LBS_JSON=$(oci lb load-balancer list --region "$REGION" --compartment-id "$TENANCY" \
-  --compartment-id-in-subtree true --all --output json) \
-  || fail "cannot inventory load balancers across the tenancy in $REGION"
-LBS=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data",[])))' <<<"$LBS_JSON") \
-  || fail "cannot calculate load-balancer inventory"
+LBS=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  LB_JSON=$(oci lb load-balancer list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory load balancers in compartment $compartment"
+  COMP_LBS=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data",[])))' <<<"$LB_JSON") \
+    || fail "cannot calculate load-balancer inventory"
+  LBS=$((LBS + COMP_LBS))
+done <<<"$COMPARTMENT_IDS"
 echo "6/7 existing load balancers across tenancy: $LBS (this plan creates none; ingress uses the VM's existing reverse proxy)"
 
-oci compute instance list --region "$REGION" --compartment-id "$TENANCY" --compartment-id-in-subtree true --all \
-  --query 'data[?"lifecycle-state"==`RUNNING`].{name:"display-name",shape:shape,ocpus:"shape-config".ocpus,memory:"shape-config"."memory-in-gbs"}' --output table
-INSTANCES_JSON=$(oci compute instance list --region "$REGION" --compartment-id "$TENANCY" \
-  --compartment-id-in-subtree true --all --output json) \
-  || fail "cannot inventory compute instances across the tenancy in $REGION"
-NONFREE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING" and i.get("shape") not in ("VM.Standard.A1.Flex","VM.Standard.E2.1.Micro")))' <<<"$INSTANCES_JSON") \
-  || fail "cannot calculate compute inventory"
-[ "$NONFREE" = "0" ] || fail "compartment runs $NONFREE non-Always-Free instance(s); review costs before continuing"
-echo "7/7 no paid compute in the compartment"
+NONFREE=0
+while IFS= read -r compartment; do
+  [ -n "$compartment" ] || continue
+  INSTANCES_JSON=$(oci compute instance list --region "$REGION" --compartment-id "$compartment" --all --output json) \
+    || fail "cannot inventory compute instances in compartment $compartment"
+  python3 -c 'import json,sys; d=json.load(sys.stdin); [print(i.get("display-name",""),i.get("shape",""),i.get("shape-config",{}).get("ocpus",""),i.get("shape-config",{}).get("memory-in-gbs","")) for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING"]' <<<"$INSTANCES_JSON" \
+    | awk '{printf "   running instance: %s | %s | OCPU=%s | memory=%s GB\\n",$1,$2,$3,$4}'
+  COMP_NONFREE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING" and i.get("shape") not in ("VM.Standard.A1.Flex","VM.Standard.E2.1.Micro")))' <<<"$INSTANCES_JSON") \
+    || fail "cannot calculate compute inventory in compartment $compartment"
+  NONFREE=$((NONFREE + COMP_NONFREE))
+done <<<"$COMPARTMENT_IDS"
+[ "$NONFREE" = "0" ] || fail "tenancy runs $NONFREE non-Always-Free instance(s); review costs before continuing"
+echo "7/7 no paid compute in the tenancy"
 if [ -n "${AAV_INSTANCE_OCID:-}" ]; then
   BVID=$(oci compute boot-volume-attachment list --region "$REGION" --availability-domain "$AD" \
     --compartment-id "$AAV_COMPARTMENT_OCID" --instance-id "$AAV_INSTANCE_OCID" --query 'data[0]."boot-volume-id"' --raw-output)
