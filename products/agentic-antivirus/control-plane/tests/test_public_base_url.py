@@ -16,6 +16,7 @@ from app.routers import auth
 
 @pytest.mark.parametrize("url", [
     "https://api.softwareequality.com/apps/agentic-antivirus",
+    "https://aav.softwareequality.com",
     "https://console.example.com",
     "http://localhost:3000",
     "http://127.0.0.1:8000/apps/agentic-antivirus",
@@ -29,6 +30,7 @@ def test_a_reachable_base_url_is_accepted(url):
     "https://api.softwareequality.com:8080/apps/agentic-antivirus",
     "http://api.softwareequality.com/apps/agentic-antivirus",
     "https://api.softwareequality.com/apps/agentic-antivirus/",
+    "https://aav.softwareequality.com/",
     "not-a-url",
     "",
 ])
