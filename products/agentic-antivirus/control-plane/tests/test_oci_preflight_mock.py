@@ -268,23 +268,18 @@ def test_fails_closed_when_an_oci_inventory_call_fails(mock_oci_path, tmp_path, 
     assert "STOP:" in combined, f"expected a 'STOP: ...' fail-closed message; got:\n{combined}"
 
 
-def test_the_ad_lookup_on_line_37_stops_the_script_but_with_no_fail_message(mock_oci_path, tmp_path):
-    """FINDING (not a fix -- this task is read-only on source code): every OCI call in
-    preflight.sh is wrapped in `|| fail "..."` with a specific, readable message -- except the very
-    first `oci iam availability-domain list` call (the one that derives $AD, used for the
-    A1.Flex-shape and quota checks), which relies solely on `set -euo pipefail` to stop the script
-    when the command substitution's command fails. It still stops (this is not a fail-open/security
-    defect: no resource check after this line can silently proceed with a wrong or empty $AD), but
-    unlike every other failure path in this script, it stops with no "STOP: ..." diagnostic at all
-    -- whoever runs this preflight by hand gets an abrupt, unexplained halt right after "1/7 region
-    ... verified" instead of a message naming what failed. This is a minor operability gap, not a
-    security gap, and is reported here rather than patched, per this task's read-only scope."""
+def test_ad_lookup_failure_stops_with_an_explicit_diagnostic(mock_oci_path, tmp_path):
+    """The first availability-domain lookup must fail closed with the same actionable
+    diagnostic convention as the other OCI calls. A missing AD must never be treated as
+    an empty value or allow shape/quota checks to continue."""
     scenario = base_scenario()
     scenario["iam.availability-domain.list"][TENANCY] = "__fail__"
     result = run_preflight(scenario, mock_oci_path, tmp_path)
-    assert result.returncode != 0, "the script must still stop even without an explicit fail() call here"
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, "the script must stop when OCI cannot list availability domains"
     assert "PREFLIGHT PASSED" not in result.stdout
-    assert "2/7" not in result.stdout, "the script continued past the AD lookup despite its failure"
+    assert "2/7" not in result.stdout, "the script continued past the failed AD lookup"
+    assert f"STOP: cannot list availability domains for {REGION}" in combined
 
 
 def test_fails_closed_when_region_is_not_subscribed(mock_oci_path, tmp_path):
