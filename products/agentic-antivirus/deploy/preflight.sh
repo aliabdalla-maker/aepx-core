@@ -17,7 +17,7 @@ command -v oci >/dev/null || fail "OCI CLI not available"
 # parent. The latter is only the tenancy for a direct child and is wrong for nested compartments.
 PROFILE=${OCI_CLI_PROFILE:-DEFAULT}
 CONFIG="${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}"
-TENANCY="${OCI_TENANCY_OCID:-}"
+TENANCY="${OCI_TENANCY_OCID:-${OCI_CLI_TENANCY:-}}"
 if [ -z "$TENANCY" ] && [ -r "$CONFIG" ]; then
   TENANCY=$(awk -v section="[$PROFILE]" '
     $0 == section { in_profile=1; next }
