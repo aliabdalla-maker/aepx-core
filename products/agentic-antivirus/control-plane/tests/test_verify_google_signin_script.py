@@ -1,8 +1,5 @@
-"""Exercises deploy/verify-google-signin.sh against a stub HTTP server standing in for the
-control-plane's own /v1/auth/providers endpoint -- no real network, no Google, no OCI. Proves the
-three cases an operator running this script after a deployment actually needs distinguished:
-Google correctly advertised and matching, correctly reported as not configured, and a mismatch
-between what the shell's AAV_OIDC_CLIENT_ID says and what the running container reports.
+"""Exercises deploy/verify-google-signin.sh against a stub HTTP server -- no Google or OCI.
+Proves it checks the AAV API mount, server identity, and Google client ID before passing.
 """
 from __future__ import annotations
 
@@ -22,14 +19,16 @@ CLIENT_ID = "test-client-id.apps.googleusercontent.com"
 
 class _ProvidersHandler(http.server.BaseHTTPRequestHandler):
     body = b'{"password": true, "google": null}'
+    identity = "agentic-antivirus-control-plane"
 
     def do_GET(self):
-        if self.path != "/v1/auth/providers":
+        if self.path != "/api/v1/auth/providers":
             self.send_response(404)
             self.end_headers()
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Application-Identity", self.identity)
         self.end_headers()
         self.wfile.write(self.body)
 
@@ -65,7 +64,7 @@ def run(base_url: str, client_id: str | None):
 def test_passes_when_the_running_service_matches_the_configured_client_id(stub_server):
     server, handler_cls = stub_server
     handler_cls.body = json.dumps({"password": True, "google": {"client_id": CLIENT_ID}}).encode()
-    result = run(f"http://127.0.0.1:{server.server_port}", CLIENT_ID)
+    result = run(f"http://127.0.0.1:{server.server_port}/api", CLIENT_ID)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Google sign-in verified" in result.stdout
 
@@ -73,7 +72,7 @@ def test_passes_when_the_running_service_matches_the_configured_client_id(stub_s
 def test_passes_when_google_is_correctly_unconfigured(stub_server):
     server, handler_cls = stub_server
     handler_cls.body = json.dumps({"password": True, "google": None}).encode()
-    result = run(f"http://127.0.0.1:{server.server_port}", None)
+    result = run(f"http://127.0.0.1:{server.server_port}/api", None)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "not configured" in result.stdout
 
@@ -83,7 +82,7 @@ def test_fails_when_the_running_service_advertises_a_different_client_id(stub_se
     never restarted after /etc/aav/aav.env changed, and the two have silently drifted apart."""
     server, handler_cls = stub_server
     handler_cls.body = json.dumps({"password": True, "google": {"client_id": "a-different-client-id"}}).encode()
-    result = run(f"http://127.0.0.1:{server.server_port}", CLIENT_ID)
+    result = run(f"http://127.0.0.1:{server.server_port}/api", CLIENT_ID)
     assert result.returncode != 0
     assert "STOP:" in (result.stdout + result.stderr)
     assert "a-different-client-id" in (result.stdout + result.stderr)
@@ -92,7 +91,7 @@ def test_fails_when_the_running_service_advertises_a_different_client_id(stub_se
 def test_fails_when_configured_locally_but_the_running_service_reports_none(stub_server):
     server, handler_cls = stub_server
     handler_cls.body = json.dumps({"password": True, "google": None}).encode()
-    result = run(f"http://127.0.0.1:{server.server_port}", CLIENT_ID)
+    result = run(f"http://127.0.0.1:{server.server_port}/api", CLIENT_ID)
     assert result.returncode != 0
     assert "STOP:" in (result.stdout + result.stderr)
 
@@ -102,13 +101,24 @@ def test_fails_when_configured_but_unknown_to_this_shell(stub_server):
     configured it) but this shell's own environment doesn't know AAV_OIDC_CLIENT_ID."""
     server, handler_cls = stub_server
     handler_cls.body = json.dumps({"password": True, "google": {"client_id": CLIENT_ID}}).encode()
-    result = run(f"http://127.0.0.1:{server.server_port}", None)
+    result = run(f"http://127.0.0.1:{server.server_port}/api", None)
     assert result.returncode != 0
     assert "STOP:" in (result.stdout + result.stderr)
 
 
+def test_fails_closed_when_endpoint_identifies_as_bam_or_another_service(stub_server):
+    """A matching client ID is not enough: a neighbour service must never satisfy AAV's check."""
+    server, handler_cls = stub_server
+    handler_cls.body = json.dumps({"password": True, "google": {"client_id": CLIENT_ID}}).encode()
+    handler_cls.identity = "business-ai-manager-control-plane"
+    result = run(f"http://127.0.0.1:{server.server_port}/api", CLIENT_ID)
+    assert result.returncode != 0
+    assert "STOP:" in (result.stdout + result.stderr)
+    assert "business-ai-manager-control-plane" in (result.stdout + result.stderr)
+
+
 def test_fails_when_the_service_is_unreachable():
     # Port 1 on loopback: nothing listens there, and it needs no root/bind privileges to try.
-    result = run("http://127.0.0.1:1", CLIENT_ID)
+    result = run("http://127.0.0.1:1/api", CLIENT_ID)
     assert result.returncode != 0
     assert "STOP: cannot reach" in (result.stdout + result.stderr)
