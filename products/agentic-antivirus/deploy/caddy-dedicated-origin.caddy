@@ -1,0 +1,10 @@
+# Dedicated-origin Caddy site for AAV. Install as a separate site block in the host Caddyfile,
+# not inside api.softwareequality.com. Caddy obtains and renews TLS for this hostname automatically
+# once DNS points aav.softwareequality.com at this host and ports 80/443 reach Caddy.
+# The AAV web container is reachable on the shared proxy network as aav-web.
+aav.softwareequality.com {
+	request_body {
+		max_size 110MB
+	}
+	reverse_proxy aav-web:8080
+}
