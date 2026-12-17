@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
-# Confirms the running AAV control-plane advertises Google sign-in consistently with its own
-# AAV_OIDC_* configuration (closes the "does /v1/auth/providers advertise Google sign-in" and
-# "is the configured client ID actually live" deployment-verification steps). READ-ONLY: it only
-# GETs the already-running service's own /v1/auth/providers endpoint. It never contacts Google,
-# OCI, or any other external API, and never touches /etc/aav/aav.env or any secret.
-#   verify-google-signin.sh [BASE_URL]      # default BASE_URL: http://127.0.0.1:8080
-# Run this on the deployed host, in the same shell/session where AAV_OIDC_CLIENT_ID is exported
-# from /etc/aav/aav.env, after (re)starting the stack -- it checks what the running container is
-# actually doing, not what the env file on disk says.
+# Confirms the live AAV API endpoint identifies itself as AAV and advertises the same Google
+# OAuth client ID configured in this shell. This catches both wrong-upstream routing (including
+# BAM on the shared origin) and stale/mismatched OIDC environment in a running container.
+# READ-ONLY: GET only; temporary response files are removed on exit. No Google or OCI API calls.
+#   verify-google-signin.sh [API_BASE_URL]
+# Default: https://api.softwareequality.com/apps/agentic-antivirus/api
+# Standard non-cohost Compose can instead use http://127.0.0.1:18480/api.
+# In cohost production, use the public AAV path above (the host port is intentionally unpublished).
+# Run on the deployed host after exporting AAV_OIDC_CLIENT_ID from /etc/aav/aav.env.
 set -euo pipefail
-BASE=${1:-http://127.0.0.1:8080}
+API_BASE=${1:-https://api.softwareequality.com/apps/agentic-antivirus/api}
+API_BASE=${API_BASE%/}
 EXPECTED_CLIENT_ID="${AAV_OIDC_CLIENT_ID:-}"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-RESP=$(curl -fsS "$BASE/v1/auth/providers") || {
-  echo "STOP: cannot reach $BASE/v1/auth/providers -- is the control-plane container running and" \
-       "is this host allowed to reach it?" >&2
+if ! curl -fsS -D "$TMP_DIR/headers" -o "$TMP_DIR/body" "$API_BASE/v1/auth/providers"; then
+  echo "STOP: cannot reach $API_BASE/v1/auth/providers -- check the AAV proxy route and control-plane health." >&2
   exit 1
-}
+fi
+
+IDENTITY=$(awk 'tolower($1) == "x-application-identity:" { gsub("\\r", "", $2); identity=$2 } END { print identity }' "$TMP_DIR/headers")
+if [ "$IDENTITY" != "agentic-antivirus-control-plane" ]; then
+  echo "STOP: $API_BASE identified itself as ${IDENTITY:-<missing>}, not agentic-antivirus-control-plane." >&2
+  echo "This may be a wrong upstream or an AAV/BAM reverse-proxy route mix-up; refusing to inspect its sign-in config." >&2
+  exit 1
+fi
+
+RESP=$(cat "$TMP_DIR/body")
 GOOGLE=$(python3 -c 'import json,sys
 d = json.loads(sys.argv[1])
 g = d.get("google")
@@ -24,24 +35,22 @@ print(g.get("client_id") if g else "")' "$RESP")
 
 if [ -z "$EXPECTED_CLIENT_ID" ]; then
   if [ -n "$GOOGLE" ]; then
-    echo "STOP: AAV_OIDC_CLIENT_ID is not set in this shell, but the running service already" \
+    echo "STOP: AAV_OIDC_CLIENT_ID is not set in this shell, but the AAV control-plane already" \
          "advertises Google sign-in with client_id=$GOOGLE -- check /etc/aav/aav.env on the" \
-         "host, not just this shell's environment" >&2
+         "host, not just this shell's environment." >&2
     exit 1
   fi
-  echo "Google sign-in not configured (AAV_OIDC_CLIENT_ID unset) and /v1/auth/providers correctly reports none."
+  echo "AAV identity verified; Google sign-in is correctly unconfigured (AAV_OIDC_CLIENT_ID unset)."
   exit 0
 fi
 
 if [ "$GOOGLE" != "$EXPECTED_CLIENT_ID" ]; then
-  echo "STOP: AAV_OIDC_CLIENT_ID=$EXPECTED_CLIENT_ID but /v1/auth/providers reports" \
-       "google.client_id=${GOOGLE:-<none>} -- the running container is not using this" \
-       "configuration (check compose.yml's env passthrough and that the stack was restarted" \
-       "after the last change to /etc/aav/aav.env)" >&2
+  echo "STOP: AAV_OIDC_CLIENT_ID=$EXPECTED_CLIENT_ID but the AAV control-plane reports" \
+       "google.client_id=${GOOGLE:-<none>} -- check compose.yml env passthrough and restart the stack" \
+       "after changing /etc/aav/aav.env." >&2
   exit 1
 fi
 
+echo "AAV backend identity verified: $IDENTITY."
 echo "Google sign-in verified: /v1/auth/providers reports client_id=$GOOGLE, matching AAV_OIDC_CLIENT_ID."
-echo "Note: this only confirms the running service's own configuration is self-consistent. It does"
-echo "NOT verify the Google Cloud OAuth client's authorised JavaScript origins or redirect URI --"
-echo "those must still be checked by hand in Google Cloud Console (see the AAV runbook)."
+echo "Note: this does not verify Google Cloud's authorised JavaScript origin or redirect URI; check the AAV runbook."
