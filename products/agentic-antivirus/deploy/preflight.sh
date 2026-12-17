@@ -58,7 +58,7 @@ echo "4/7 image: $IMG"
 COMPARTMENTS_JSON=$(oci iam compartment list --compartment-id "$TENANCY" \
   --compartment-id-in-subtree true --access-level ANY --all --output json) \
   || fail "cannot enumerate the tenancy compartment tree"
-COMPARTMENT_IDS=$(python3 -c 'import json,sys; d=json.load(sys.stdin); ids=[sys.argv[1]]+[c["id"] for c in d.get("data",[]) if c.get("lifecycle-state")=="ACTIVE"]; print("\\n".join(dict.fromkeys(ids)))' "$TENANCY" <<<"$COMPARTMENTS_JSON") \
+COMPARTMENT_IDS=$(python3 -c 'import json,sys; d=json.load(sys.stdin); ids=[sys.argv[1]]+[c["id"] for c in d.get("data",[]) if c.get("lifecycle-state")=="ACTIVE"]; print("\n".join(dict.fromkeys(ids)))' "$TENANCY" <<<"$COMPARTMENTS_JSON") \
   || fail "cannot parse tenancy compartments"
 [ -n "$COMPARTMENT_IDS" ] || fail "tenancy compartment inventory is empty"
 
@@ -77,7 +77,7 @@ done <<<"$COMPARTMENT_IDS"
 
 AD_JSON=$(oci iam availability-domain list --region "$REGION" --compartment-id "$TENANCY" --output json) \
   || fail "cannot list availability domains for storage inventory"
-AVAILABILITY_DOMAINS=$(python3 -c 'import json,sys; print("\\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON") \
+AVAILABILITY_DOMAINS=$(python3 -c 'import json,sys; print("\n".join(x["name"] for x in json.load(sys.stdin).get("data",[])))' <<<"$AD_JSON") \
   || fail "cannot parse availability-domain inventory"
 BOOT=0
 while IFS= read -r compartment; do
@@ -112,8 +112,7 @@ while IFS= read -r compartment; do
   [ -n "$compartment" ] || continue
   INSTANCES_JSON=$(oci compute instance list --region "$REGION" --compartment-id "$compartment" --all --output json) \
     || fail "cannot inventory compute instances in compartment $compartment"
-  python3 -c 'import json,sys; d=json.load(sys.stdin); [print(i.get("display-name",""),i.get("shape",""),i.get("shape-config",{}).get("ocpus",""),i.get("shape-config",{}).get("memory-in-gbs","")) for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING"]' <<<"$INSTANCES_JSON" \
-    | awk '{printf "   running instance: %s | %s | OCPU=%s | memory=%s GB\\n",$1,$2,$3,$4}'
+  python3 -c 'import json,sys; d=json.load(sys.stdin); [print("   running instance: {} | {} | OCPU={} | memory={} GB".format(i.get("display-name",""),i.get("shape",""),i.get("shape-config",{}).get("ocpus",""),i.get("shape-config",{}).get("memory-in-gbs",""))) for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING"]' <<<"$INSTANCES_JSON"
   COMP_NONFREE=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for i in d.get("data",[]) if i.get("lifecycle-state")=="RUNNING" and i.get("shape") not in ("VM.Standard.A1.Flex","VM.Standard.E2.1.Micro")))' <<<"$INSTANCES_JSON") \
     || fail "cannot calculate compute inventory in compartment $compartment"
   NONFREE=$((NONFREE + COMP_NONFREE))
