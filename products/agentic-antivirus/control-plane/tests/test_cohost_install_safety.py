@@ -24,3 +24,25 @@ def test_cohost_installer_stops_when_compose_guard_fails():
     postgres_start = source.index("$DC up -d postgres")
     assert guard < postgres_start
     assert "python3 guard.py >/dev/null 2>&1 ||" not in source
+
+def test_backup_requires_root_owned_restrictive_passphrase_and_offsite_storage():
+    backup = (REPO_ROOT / "products" / "agentic-antivirus" / "deploy" / "backup.sh").read_text()
+    assert '[ -L "$PASS_FILE" ]' in backup
+    assert '[ "$PASS_UID" != "0" ]' in backup
+    assert '8#$PASS_MODE & 077' in backup
+    for name in (
+        "AAV_OBJECT_STORE_ENDPOINT", "AAV_OBJECT_STORE_REGION", "AAV_OBJECT_STORE_BUCKET",
+        "AAV_OBJECT_STORE_ACCESS_KEY", "AAV_OBJECT_STORE_SECRET_KEY",
+    ):
+        assert name in backup
+    assert 'python -m app.admin store-backup "$NAME"' in backup
+    assert 'python -m app.admin fetch-backup "$NAME"' in backup
+    assert 'cmp -s "$FINAL" "$REMOTE"' in backup
+    assert "off-VM copy failed" not in backup
+
+
+def test_backup_verification_happens_before_retention_pruning():
+    backup = (REPO_ROOT / "products" / "agentic-antivirus" / "deploy" / "backup.sh").read_text()
+    verified = backup.index('cmp -s "$FINAL" "$REMOTE"')
+    retention = backup.index('ls -1t "$OUT"/aav-*.dump.enc')
+    assert verified < retention
