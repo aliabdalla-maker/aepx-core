@@ -1,16 +1,20 @@
 """Account management (FN-01, UI-09, BE-07, KPI-05 failed logins, D-12 both account models)."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
+from urllib.parse import urlparse
 
 import httpx
 import jwt
 from fastapi import APIRouter, Cookie, Depends, Form, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, EmailStr, Field
 
 from app import audit, crypto, db, mailer
@@ -248,7 +252,7 @@ def _jwks(url: str) -> jwt.PyJWKClient:
     return _JWKS[url]
 
 
-def _oidc_exchange(id_token: str, organisation: str, locale: str) -> dict:
+def _oidc_exchange(id_token: str, organisation: str, locale: str, expected_nonce: str | None = None) -> dict:
     """Verify a Google/OIDC ID token and return a new session. Shared by the JSON endpoint and the
     redirect (login_uri) callback so both verify identically. Raises HTTPException on any failure."""
     if not (settings.oidc_issuer and settings.oidc_client_id and settings.oidc_jwks_url):
@@ -259,10 +263,24 @@ def _oidc_exchange(id_token: str, organisation: str, locale: str) -> dict:
                             issuer=settings.oidc_issuer)
     except (jwt.PyJWTError, httpx.HTTPError) as exc:
         raise HTTPException(401, f"invalid id token: {type(exc).__name__}")
+    if expected_nonce is not None:
+        token_nonce = claims.get("nonce")
+        if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, expected_nonce):
+            raise HTTPException(401, "invalid OIDC nonce")
     if not claims.get("email") or claims.get("email_verified") is not True:
         raise HTTPException(403, "verified email required")
     email = claims["email"].lower()
     with db.global_tx() as cur:
+        if expected_nonce is not None:
+            nonce_hash = hashlib.sha256(expected_nonce.encode("utf-8")).hexdigest()
+            cur.execute(
+                "UPDATE aav.oidc_nonces SET consumed_at = now() "
+                "WHERE nonce_hash = %s AND consumed_at IS NULL AND expires_at > now() "
+                "RETURNING nonce_hash",
+                (nonce_hash,),
+            )
+            if not cur.fetchone():
+                raise HTTPException(401, "expired or replayed OIDC nonce")
         cur.execute("SELECT id FROM aav.users WHERE (oidc_subject = %s OR email = %s) AND deleted_at IS NULL",
                     (f"{claims['iss']}|{claims['sub']}", email))
         row = cur.fetchone()
@@ -288,6 +306,32 @@ def _oidc_exchange(id_token: str, organisation: str, locale: str) -> dict:
         with db.tenant_tx(created_tid) as cur:
             audit.record(cur, tenant_id=created_tid, actor=f"user:{row['id']}", action="tenant.create", target=str(created_tid))
     return {**sess, "created": bool(created_tid)}
+
+
+@router.get("/oidc/nonce")
+def oidc_nonce():
+    """Issue a short-lived, one-use nonce for the Google Identity Services redirect flow."""
+    problem = public_base_url_problem(settings.public_base_url)
+    if problem:
+        raise HTTPException(500, f"AAV public base URL is invalid: {problem}")
+    nonce = secrets.token_urlsafe(32)
+    nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    with db.global_tx() as cur:
+        cur.execute("DELETE FROM aav.oidc_nonces WHERE expires_at <= now() OR consumed_at < now() - interval '1 day'")
+        cur.execute(
+            "INSERT INTO aav.oidc_nonces (nonce_hash, expires_at) VALUES (%s, now() + interval '5 minutes')",
+            (nonce_hash,),
+        )
+    parsed = urlparse(settings.public_base_url)
+    callback_path = parsed.path.rstrip("/") + "/api/v1/auth/oidc/callback"
+    secure = parsed.scheme == "https"
+    response = JSONResponse({"nonce": nonce})
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        "aav_oidc_nonce", nonce, max_age=300, httponly=True, secure=secure,
+        samesite="none" if secure else "lax", path=callback_path,
+    )
+    return response
 
 
 @router.post("/oidc")
@@ -320,18 +364,21 @@ _HANDOFF_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 
 @router.post("/oidc/callback")
 def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form(default=""),
-                           csrf_cookie: str | None = Cookie(default=None, alias="g_csrf_token")):
+                           csrf_cookie: str | None = Cookie(default=None, alias="g_csrf_token"),
+                           nonce_cookie: str | None = Cookie(default=None, alias="aav_oidc_nonce")):
     """login_uri target for Google Identity Services ux_mode=redirect. Google POSTs the ID token as
     `credential` plus a double-submit `g_csrf_token` (form field and cookie, which must match). Using a
     full-page redirect instead of a popup avoids the third-party-cookie / blocked-popup hangs on desktop."""
     if not g_csrf_token or not csrf_cookie or g_csrf_token != csrf_cookie:
         raise HTTPException(400, "missing or mismatched CSRF token")
+    if not nonce_cookie:
+        raise HTTPException(400, "missing OIDC nonce cookie; restart Google sign-in")
     # Validate the public application URL before exchanging the identity token or creating a
     # session. An invalid/empty base URL must never degrade into origin-root (BAM) navigation.
     base_url_problem = public_base_url_problem(settings.public_base_url)
     if base_url_problem:
         raise HTTPException(500, f"AAV public base URL is invalid: {base_url_problem}")
-    sess = _oidc_exchange(credential, organisation="", locale="en")
+    sess = _oidc_exchange(credential, organisation="", locale="en", expected_nonce=nonce_cookie)
     # AAV_PUBLIC_BASE_URL includes the app mount path (not just the origin). Serialize it as a
     # JavaScript string so the handoff never falls back to the shared host's root/BAM routes.
     app_base = json.dumps(settings.public_base_url.rstrip("/")).replace("<", "\\u003c")
@@ -339,8 +386,15 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
         token=json.dumps(sess["access_token"]).replace("<", "\\u003c"),
         app_base=app_base,
     )
-    return HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
-                                       "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+    response = HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
+                                           "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+    parsed = urlparse(settings.public_base_url)
+    callback_path = parsed.path.rstrip("/") + "/api/v1/auth/oidc/callback"
+    response.delete_cookie(
+        "aav_oidc_nonce", path=callback_path, secure=parsed.scheme == "https",
+        httponly=True, samesite="none" if parsed.scheme == "https" else "lax",
+    )
+    return response
 
 
 @router.get("/providers")
