@@ -296,21 +296,24 @@ def oidc_login(body: OidcIn):
     return _oidc_exchange(body.id_token, body.organisation, body.locale)
 
 
-# Minimal page returned after a redirect-mode (ux_mode=redirect) Google sign-in: it stores the bearer
-# token in sessionStorage (where lib/api.ts reads it), picks the first tenant, then lands on the console.
-# No token is ever placed in a URL. Its own CSP allows just this inline script and same-origin fetch.
+# Minimal page returned after a redirect-mode (ux_mode=redirect) Google sign-in. The app is
+# deployed below AAV_PUBLIC_BASE_URL (currently /apps/agentic-antivirus) beside BAM on the same
+# origin. Keep BOTH the follow-up API request and the browser return path under that prefix:
+# origin-root URLs would hit the neighbour app's routes and can send the AAV bearer token to BAM.
+# No token is ever placed in a URL. CSP permits only same-origin fetches and this inline handoff.
 _HANDOFF_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'"
 _HANDOFF_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Signing in…</title></head>
 <body><p>Signing you in…</p><script>
 (async function(){{
   var t = {token};
+  var appBase = {app_base};
   try{{ sessionStorage.setItem("aav.token", t); }}catch(e){{}}
   try{{
-    var me = await fetch("/api/v1/auth/me", {{headers:{{Authorization:"Bearer "+t}}}}).then(function(r){{return r.json();}});
+    var me = await fetch(appBase + "/api/v1/auth/me", {{headers:{{Authorization:"Bearer "+t}}}}).then(function(r){{return r.json();}});
     if(me && me.tenants && me.tenants[0]) try{{ sessionStorage.setItem("aav.tenant", me.tenants[0].tenant_id); }}catch(e){{}}
   }}catch(e){{}}
-  location.replace("/");
+  location.replace(appBase + "/");
 }})();
 </script></body></html>"""
 
@@ -324,7 +327,13 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
     if not g_csrf_token or not csrf_cookie or g_csrf_token != csrf_cookie:
         raise HTTPException(400, "missing or mismatched CSRF token")
     sess = _oidc_exchange(credential, organisation="", locale="en")
-    page = _HANDOFF_HTML.format(token=json.dumps(sess["access_token"]).replace("<", "\\u003c"))
+    # AAV_PUBLIC_BASE_URL includes the app mount path (not just the origin). Serialize it as a
+    # JavaScript string so the handoff never falls back to the shared host's root/BAM routes.
+    app_base = json.dumps(settings.public_base_url.rstrip("/")).replace("<", "\\u003c")
+    page = _HANDOFF_HTML.format(
+        token=json.dumps(sess["access_token"]).replace("<", "\\u003c"),
+        app_base=app_base,
+    )
     return HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
                                        "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
