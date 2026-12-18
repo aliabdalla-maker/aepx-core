@@ -100,6 +100,18 @@ def test_oidc_handoff_keeps_api_and_return_urls_inside_aav_mount(client, google,
     assert 'location.replace("/")' not in response.text
 
 
+def test_oidc_redirect_callback_fails_closed_when_public_base_url_is_invalid(client, google, monkeypatch):
+    """An invalid AAV mount must fail before exchanging the Google credential or creating a session."""
+    monkeypatch.setattr(auth, "settings", dataclasses.replace(auth.settings, public_base_url=""))
+    response = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": token("invalid-base@gmail.com"), "g_csrf_token": "csrf-invalid-base"},
+        headers={"Cookie": "g_csrf_token=csrf-invalid-base"},
+    )
+    assert response.status_code == 500
+    assert "AAV public base URL is invalid" in response.text
+
+
 def test_oidc_redirect_callback_rejects_csrf_mismatch(client, google):
     r = client.post("/v1/auth/oidc/callback",
                     data={"credential": token("c@gmail.com"), "g_csrf_token": "one"},
