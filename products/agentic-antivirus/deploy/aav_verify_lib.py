@@ -1,38 +1,23 @@
 #!/usr/bin/env python3
-"""Helper library for aav_production_verify.sh: JSON-aware OAuth-leak detection and
-proper URL-based redirect validation. Invoked as a CLI so the bash script stays simple.
+"""Read-only AAV production verification helpers.
 
-Usage:
-  aav_verify_lib.py leak-check <aav_providers_body_file>
-      Reads AAV's own scoped providers JSON, extracts google.client_id, prints it to
-      stdout as CLIENT_ID=<value> (public identifier, not a secret) for the caller to
-      search for at the root endpoint. Exits 1 if client_id cannot be found.
-
-  aav_verify_lib.py leak-scan <client_id> <root_status> <root_body_file>
-      Exit 0 ("SAFE") if the given client_id is not present anywhere in the root
-      response (as JSON, recursively through nested objects/arrays/values, or as a
-      raw substring if the body is not valid JSON). Exit 1 ("LEAK") if found.
-      Exit 2 ("SERVER_ERROR") if root_status is 5xx -- an unexpected server error is
-      never silently treated as "safe", and is reported as a distinct failure mode.
-      Never prints the full body (avoids dumping OAuth configuration); only the
-      verdict and, on LEAK, which exact value matched.
-
-  aav_verify_lib.py redirect-check <expected_host> <aav_mount> <location>
-      Validates a Location header value against the AAV mount, using proper URL
-      parsing (scheme/host/path boundary) rather than string-prefix matching. Exits 0
-      and prints OK for a valid in-mount destination (absolute or relative). Exits 1
-      and prints the specific reason for anything else: external host, root redirect,
-      invalid path-prefix (e.g. /apps/agentic-antivirus-evil), malformed URL, or an
-      unexpected scheme.
+Exit codes for leak-scan: 0 SAFE, 1 LEAK, 2 SERVER_ERROR, 3 UNEXPECTED_RESPONSE.
+Redirect validation canonicalizes paths and rejects traversal and authority tricks.
 """
+from __future__ import annotations
+
 import json
+import re
 import sys
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlsplit
+
+
+SAFE_ROOT_STATUSES = {200, 404}
+_BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
+_ENCODED_SEPARATOR = re.compile(r"%(?:2f|5c)", re.IGNORECASE)
 
 
 def _find_value_recursive(obj, needle):
-    """True if `needle` appears as a string value (or substring of one) anywhere in
-    a parsed JSON structure, at any nesting depth, in objects, arrays or scalars."""
     if isinstance(obj, dict):
         return any(_find_value_recursive(v, needle) for v in obj.values())
     if isinstance(obj, list):
@@ -49,11 +34,12 @@ def cmd_leak_check(args):
     try:
         with open(args[0], "r", encoding="utf-8", errors="replace") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"ERROR: could not parse AAV providers response as JSON: {e}", file=sys.stderr)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: could not parse AAV providers response as JSON: {exc}", file=sys.stderr)
         return 2
-    client_id = (data.get("google") or {}).get("client_id") if isinstance(data, dict) else None
-    if not client_id:
+    google = data.get("google") if isinstance(data, dict) else None
+    client_id = google.get("client_id") if isinstance(google, dict) else None
+    if not isinstance(client_id, str) or not client_id:
         print("ERROR: AAV providers response did not contain google.client_id", file=sys.stderr)
         return 1
     print(f"CLIENT_ID={client_id}")
@@ -66,31 +52,84 @@ def cmd_leak_scan(args):
         return 2
     client_id, root_status, body_path = args
     try:
-        status_int = int(root_status)
-    except ValueError:
-        status_int = 0
-    if 500 <= status_int < 600:
-        print(f"SERVER_ERROR root endpoint returned HTTP {root_status} -- not evaluated as safe or leaking")
+        status = int(root_status)
+    except (TypeError, ValueError):
+        print(f"UNEXPECTED_RESPONSE invalid HTTP status {root_status!r}")
+        return 3
+
+    if 500 <= status <= 599:
+        print(f"SERVER_ERROR root endpoint returned HTTP {status}")
         return 2
+    if status not in SAFE_ROOT_STATUSES:
+        print(f"UNEXPECTED_RESPONSE root endpoint returned non-allowlisted HTTP {status}")
+        return 3
+    if not client_id:
+        print("UNEXPECTED_RESPONSE empty AAV client_id supplied")
+        return 3
+
     try:
         with open(body_path, "r", encoding="utf-8", errors="replace") as f:
             raw = f.read()
-    except OSError as e:
-        print(f"ERROR: could not read root response body: {e}", file=sys.stderr)
-        return 2
-    leaked = False
+    except OSError as exc:
+        print(f"UNEXPECTED_RESPONSE could not read root response body: {exc}", file=sys.stderr)
+        return 3
+
     try:
         parsed = json.loads(raw)
         leaked = _find_value_recursive(parsed, client_id)
     except json.JSONDecodeError:
-        # Non-JSON root response (plain HTML, etc.) -- fall back to a raw substring
-        # search, since a leak could in principle appear in any response format.
         leaked = client_id in raw
     if leaked:
-        print(f"LEAK the AAV client_id ({client_id}) is exposed in the root endpoint's response")
+        print(f"LEAK AAV client_id exposed in root endpoint response (HTTP {status})")
         return 1
-    print("SAFE AAV client_id not found in the root endpoint's response")
+    print(f"SAFE AAV client_id not found in root endpoint response (HTTP {status})")
     return 0
+
+
+def _canonical_path(path: str) -> tuple[str | None, str | None]:
+    """Return repeatedly-decoded path or a rejection reason.
+
+    Encoded separators are rejected rather than normalized because proxies and app
+    servers can disagree about when they decode them.
+    """
+    if not path.startswith("/"):
+        return None, "path is not absolute"
+    if "\\\\" in path:
+        return None, "backslash in path"
+    if _BAD_PERCENT.search(path):
+        return None, "malformed percent encoding"
+    if _ENCODED_SEPARATOR.search(path):
+        return None, "encoded path separator"
+    decoded = path
+    for _ in range(5):
+        next_path = unquote(decoded)
+        if next_path == decoded:
+            break
+        if "\\\\" in next_path:
+            return None, "encoded backslash in path"
+        if _BAD_PERCENT.search(next_path):
+            return None, "malformed nested percent encoding"
+        if _ENCODED_SEPARATOR.search(next_path):
+            return None, "nested encoded path separator"
+        decoded = next_path
+    else:
+        if re.search(r"%[0-9a-fA-F]{2}", decoded):
+            return None, "excessively nested percent encoding"
+    if any(segment in (".", "..") for segment in decoded.split("/")):
+        return None, "dot segment traversal"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in decoded):
+        return None, "control character in path"
+    return decoded, None
+
+
+def _normalized_port(parts) -> int | None:
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("invalid port")
+    if port is not None:
+        return port
+    return 443 if parts.scheme.lower() == "https" else 80 if parts.scheme.lower() == "http" else None
 
 
 def cmd_redirect_check(args):
@@ -98,57 +137,79 @@ def cmd_redirect_check(args):
         print("usage: redirect-check <expected_host> <aav_mount> <location>", file=sys.stderr)
         return 2
     expected_host, aav_mount, location = args
-    aav_mount = aav_mount.rstrip("/")
-    if not location:
-        print("INVALID empty redirect destination")
+    if not location or location != location.strip():
+        print("INVALID empty or whitespace-padded redirect destination")
+        return 1
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in location) or "\\\\" in location:
+        print("INVALID control character or backslash in redirect")
+        return 1
+    if _BAD_PERCENT.search(location):
+        print("INVALID malformed percent encoding")
         return 1
 
-    expected = urlparse(expected_host)
-    target = urlparse(location)
-
-    if target.scheme and target.netloc:
-        # Absolute URL: scheme and host must match the production host exactly.
-        if target.scheme not in ("https", "http"):
-            print(f"INVALID unexpected scheme: {target.scheme!r}")
-            return 1
-        if target.scheme == "https" and expected.scheme == "https" and target.netloc != expected.netloc:
-            print(f"INVALID redirect to external host: {target.netloc!r} (expected {expected.netloc!r})")
-            return 1
-        if target.netloc != expected.netloc:
-            print(f"INVALID redirect to external host: {target.netloc!r} (expected {expected.netloc!r})")
-            return 1
-        path = target.path
-    elif location.startswith("//"):
-        # Protocol-relative URL -- always treat as external/untrusted.
-        print(f"INVALID protocol-relative redirect: {location!r}")
+    try:
+        expected = urlsplit(expected_host)
+        target = urlsplit(location)
+        if expected.scheme.lower() not in ("https", "http") or not expected.hostname:
+            raise ValueError("invalid expected host")
+        if expected.username is not None or expected.password is not None:
+            raise ValueError("credentials in expected host")
+        expected_port = _normalized_port(expected)
+    except ValueError as exc:
+        print(f"INVALID malformed URL authority: {exc}")
         return 1
-    elif location.startswith("/"):
-        path = location
+
+    mount = aav_mount.rstrip("/")
+    if not mount.startswith("/") or mount == "/" or any(s in (".", "..") for s in mount.split("/")):
+        print("INVALID AAV mount configuration")
+        return 1
+
+    if location.startswith("//"):
+        print("INVALID protocol-relative redirect")
+        return 1
+    if target.scheme or target.netloc:
+        if not target.scheme or not target.netloc:
+            print("INVALID incomplete absolute URL")
+            return 1
+        try:
+            target_port = _normalized_port(target)
+        except ValueError as exc:
+            print(f"INVALID redirect authority: {exc}")
+            return 1
+        if target.username is not None or target.password is not None:
+            print("INVALID redirect contains user information")
+            return 1
+        if target.scheme.lower() != expected.scheme.lower():
+            print(f"INVALID redirect scheme {target.scheme!r} does not match expected {expected.scheme!r}")
+            return 1
+        if (target.hostname or "").lower() != expected.hostname.lower() or target_port != expected_port:
+            print(f"INVALID redirect authority {target.netloc!r} does not match expected host")
+            return 1
+        raw_path = target.path or "/"
     else:
-        print(f"INVALID malformed or relative-without-leading-slash redirect: {location!r}")
+        if not location.startswith("/"):
+            print("INVALID relative redirect without leading slash")
+            return 1
+        raw_path = target.path
+
+    path, problem = _canonical_path(raw_path)
+    if problem:
+        print(f"INVALID redirect path: {problem}")
         return 1
-
-    path = path.split("?", 1)[0].split("#", 1)[0]  # ignore query/fragment for the path check
-
-    if path == "/":
+    if path == "/" or path == "":
         print("INVALID redirect targets the root application (BAM)")
         return 1
-    if path == aav_mount or path == aav_mount + "/":
+    if path == mount or path == mount + "/":
         print("OK redirect targets the AAV mount root")
         return 0
-    if path.startswith(aav_mount + "/"):
+    if path.startswith(mount + "/"):
         print("OK redirect stays within the AAV mount")
         return 0
-    # Catches /apps/agentic-antivirus-evil and similar prefix-but-not-boundary cases.
     print(f"INVALID redirect path is outside the AAV mount boundary: {path!r}")
     return 1
 
 
-COMMANDS = {
-    "leak-check": cmd_leak_check,
-    "leak-scan": cmd_leak_scan,
-    "redirect-check": cmd_redirect_check,
-}
+COMMANDS = {"leak-check": cmd_leak_check, "leak-scan": cmd_leak_scan, "redirect-check": cmd_redirect_check}
 
 
 def main():
