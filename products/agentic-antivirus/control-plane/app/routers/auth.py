@@ -326,6 +326,11 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
     full-page redirect instead of a popup avoids the third-party-cookie / blocked-popup hangs on desktop."""
     if not g_csrf_token or not csrf_cookie or g_csrf_token != csrf_cookie:
         raise HTTPException(400, "missing or mismatched CSRF token")
+    # Validate the public application URL before exchanging the identity token or creating a
+    # session. An invalid/empty base URL must never degrade into origin-root (BAM) navigation.
+    base_url_problem = public_base_url_problem(settings.public_base_url)
+    if base_url_problem:
+        raise HTTPException(500, f"AAV public base URL is invalid: {base_url_problem}")
     sess = _oidc_exchange(credential, organisation="", locale="en")
     # AAV_PUBLIC_BASE_URL includes the app mount path (not just the origin). Serialize it as a
     # JavaScript string so the handoff never falls back to the shared host's root/BAM routes.
