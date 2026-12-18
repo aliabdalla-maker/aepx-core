@@ -41,7 +41,11 @@ exit 91
     docker.chmod(0o755)
     fake_stat = bindir / "stat"
     fake_stat.write_text("""#!/bin/sh
-if [ "$1" = "-c" ]; then echo "0 600"; else exec /usr/bin/stat "$@"; fi
+if [ "$1" = "-c" ]; then
+  printf '%s %s\\n' "${MOCK_STAT_UID:-0}" "${MOCK_STAT_MODE:-600}"
+else
+  exec /usr/bin/stat "$@"
+fi
 """)
     fake_stat.chmod(0o755)
     passfile = tmp_path / "backup.pass"
@@ -126,4 +130,21 @@ def test_backup_rejects_symlinked_passphrase_file(tmp_path):
     result = _run(env)
     assert result.returncode == 4
     assert "not a symlink" in result.stderr
+    assert list(out.iterdir()) == []
+
+def test_backup_rejects_non_root_owned_passphrase_file(tmp_path):
+    env, out, _, _ = _harness(tmp_path)
+    env["MOCK_STAT_UID"] = "1001"
+    result = _run(env)
+    assert result.returncode == 4
+    assert "root-owned" in result.stderr
+    assert list(out.iterdir()) == []
+
+
+def test_backup_rejects_group_or_world_readable_passphrase_file(tmp_path):
+    env, out, _, _ = _harness(tmp_path)
+    env["MOCK_STAT_MODE"] = "640"
+    result = _run(env)
+    assert result.returncode == 4
+    assert "group/world permissions" in result.stderr
     assert list(out.iterdir()) == []
