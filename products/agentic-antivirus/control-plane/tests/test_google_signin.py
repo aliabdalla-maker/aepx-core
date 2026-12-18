@@ -163,6 +163,18 @@ def test_oidc_redirect_callback_rejects_nonce_mismatch(client, google):
     assert "invalid OIDC nonce" in response.text
 
 
+def test_oidc_redirect_callback_rejects_non_ascii_nonce_claim(client, google):
+    nonce = issue_nonce(client)
+    response = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": token("non-ascii-nonce@gmail.com", nonce="💥"),
+              "g_csrf_token": "csrf-non-ascii"},
+        headers={"Cookie": f"g_csrf_token=csrf-non-ascii; aav_oidc_nonce={nonce}"},
+    )
+    assert response.status_code == 401
+    assert "invalid OIDC nonce" in response.text
+
+
 def test_oidc_redirect_callback_nonce_is_one_time_and_replay_is_rejected(client, google):
     nonce = issue_nonce(client)
     credential = token(f"nonce-replay-{uuid.uuid4().hex[:8]}@gmail.com", nonce=nonce)
