@@ -11,26 +11,45 @@ def _int(name: str, default: int) -> int:
 
 
 def public_base_url_problem(url: str) -> str:
-    """Why `url` cannot carry an emailed link back to this console, or "" when it is sound.
+    """Return why AAV_PUBLIC_BASE_URL is unsafe/unreachable, or an empty string when valid.
 
-    Verification, reset and invitation links are all built from AAV_PUBLIC_BASE_URL. Behind the
-    shared reverse proxy the console answers on 443 under /apps/agentic-antivirus and never on a
-    container's own port, so a base URL that pins a port (or drops TLS) mails out a link that
-    nobody outside the VM can open. That shipped once and the mail still queued, which made it
-    look like delivery had failed; callers now refuse to queue a link they know is unreachable.
-    Localhost keeps its port and plain http, so development and the test suite are unaffected.
+    This value is embedded into login handoff HTML and used to build email links. Accept
+    only an HTTPS origin, optionally with AAV's one known co-host mount; never allow
+    credentials, query/fragment tricks, encoded path separators or arbitrary path prefixes.
     """
-    parsed = urlparse(url)
-    if not parsed.hostname:
+    if not url or url != url.strip():
+        return "must be a non-empty URL without surrounding whitespace"
+    if "\\" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        return "contains a backslash or control character"
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return "is a malformed URL"
+    if parsed.scheme.lower() not in ("https", "http"):
+        return f"must use http or https, got {parsed.scheme or 'no scheme'!r}"
+    if not hostname:
         return "has no host"
+    if parsed.username is not None or parsed.password is not None:
+        return "must not contain URL user information"
+    if parsed.query or parsed.fragment:
+        return "must not contain a query string or fragment"
     if url.endswith("/"):
         return "ends in a slash, which doubles the separator in every link built from it"
-    if parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+    if parsed.path not in ("", "/apps/agentic-antivirus"):
+        return "path must be empty (dedicated origin) or /apps/agentic-antivirus (co-host mount)"
+    if "%" in parsed.path:
+        return "must not contain percent-encoded path characters"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "contains an invalid port"
+    if hostname.lower() in ("localhost", "127.0.0.1", "::1"):
         return ""
-    if parsed.scheme != "https":
-        return f"must use https away from localhost, got {parsed.scheme or 'no scheme'!r}"
-    if parsed.port is not None:
-        return f"must not pin port {parsed.port}: the console is published on 443"
+    if parsed.scheme.lower() != "https":
+        return f"must use https away from localhost, got {parsed.scheme!r}"
+    if port is not None:
+        return f"must not pin port {port}: the console is published on 443"
     return ""
 
 

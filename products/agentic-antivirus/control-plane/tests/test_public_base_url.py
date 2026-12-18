@@ -31,6 +31,15 @@ def test_a_reachable_base_url_is_accepted(url):
     "https://api.softwareequality.com/apps/agentic-antivirus/",
     "not-a-url",
     "",
+    "https://user@console.example.com",
+    "https://console.example.com?next=/",
+    "https://console.example.com/#fragment",
+    "https://console.example.com/apps/agentic-antivirus/../bam",
+    "https://console.example.com/apps%2fagentic-antivirus",
+    "https://console.example.com:bad",
+    "ftp://localhost:3000",
+    "https://console.example.com/another-app",
+    r"https://console.example.com\\@evil.example",
 ])
 def test_a_base_url_nobody_could_open_is_rejected(url):
     assert public_base_url_problem(url) != ""
