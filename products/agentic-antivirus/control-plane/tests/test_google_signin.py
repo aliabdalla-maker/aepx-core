@@ -79,6 +79,27 @@ def test_oidc_redirect_callback_establishes_session(client, google):
     assert me["email"] == email and me["email_verified"] is True
 
 
+def test_oidc_handoff_keeps_api_and_return_urls_inside_aav_mount(client, google, monkeypatch):
+    """AAV is mounted at /apps/agentic-antivirus beside BAM on the same origin.
+    The handoff must not fetch /api/... or redirect to /, which are BAM/root routes
+    and could receive the freshly-issued AAV bearer token.
+    """
+    app_base = "https://api.softwareequality.com/apps/agentic-antivirus"
+    monkeypatch.setattr(auth, "settings", dataclasses.replace(auth.settings, public_base_url=app_base))
+    email = f"mount-{uuid.uuid4().hex[:8]}@gmail.com"
+    response = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": token(email), "g_csrf_token": "csrf-mount"},
+        headers={"Cookie": "g_csrf_token=csrf-mount"},
+    )
+    assert response.status_code == 200, response.text
+    assert f'var appBase = "{app_base}";' in response.text
+    assert 'fetch(appBase + "/api/v1/auth/me"' in response.text
+    assert 'location.replace(appBase + "/")' in response.text
+    assert 'fetch("/api/v1/auth/me"' not in response.text
+    assert 'location.replace("/")' not in response.text
+
+
 def test_oidc_redirect_callback_rejects_csrf_mismatch(client, google):
     r = client.post("/v1/auth/oidc/callback",
                     data={"credential": token("c@gmail.com"), "g_csrf_token": "one"},
