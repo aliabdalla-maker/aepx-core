@@ -94,7 +94,7 @@ def _canonical_path(path: str) -> tuple[str | None, str | None]:
     """
     if not path.startswith("/"):
         return None, "path is not absolute"
-    if "\\\\" in path:
+    if "\\" in path:
         return None, "backslash in path"
     if _BAD_PERCENT.search(path):
         return None, "malformed percent encoding"
@@ -105,7 +105,7 @@ def _canonical_path(path: str) -> tuple[str | None, str | None]:
         next_path = unquote(decoded)
         if next_path == decoded:
             break
-        if "\\\\" in next_path:
+        if "\\" in next_path:
             return None, "encoded backslash in path"
         if _BAD_PERCENT.search(next_path):
             return None, "malformed nested percent encoding"
@@ -140,7 +140,7 @@ def cmd_redirect_check(args):
     if not location or location != location.strip():
         print("INVALID empty or whitespace-padded redirect destination")
         return 1
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in location) or "\\\\" in location:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in location) or "\\" in location:
         print("INVALID control character or backslash in redirect")
         return 1
     if _BAD_PERCENT.search(location):
