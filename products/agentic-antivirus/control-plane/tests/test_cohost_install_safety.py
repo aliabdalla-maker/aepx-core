@@ -16,3 +16,11 @@ def test_cohost_installer_requires_a_readable_backup_passphrase_before_migration
     assert "refusing to migrate without a pre-migration backup" in source[guard:backup]
     assert guard < backup < migration
     assert "no pre-migration backup taken" not in source
+
+
+def test_cohost_installer_stops_when_compose_guard_fails():
+    source = INSTALLER.read_text()
+    guard = source.index("python3 guard.py >/dev/null")
+    postgres_start = source.index("$DC up -d postgres")
+    assert guard < postgres_start
+    assert "python3 guard.py >/dev/null 2>&1 ||" not in source
