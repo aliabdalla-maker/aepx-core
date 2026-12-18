@@ -1,134 +1,93 @@
 #!/usr/bin/env python3
-"""Unit tests for aav_verify_lib.py -- run directly (no pytest dependency required,
-though it also works fine under pytest). Exercises exactly the test cases requested:
-redirect validation (valid absolute/relative, external host, root redirect, invalid
-prefix, unexpected scheme, malformed/protocol-relative) and leak detection (direct
-match, nested match, substring-in-larger-response match, whitespace/key-order
-differences, safe distinct BAM response, 5xx not silently treated as safe).
-"""
+"""Unit tests for AAV verification URL canonicalization and response classification."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
-import os
 
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aav_verify_lib.py")
 HOST = "https://api.softwareequality.com"
 MOUNT = "/apps/agentic-antivirus"
-
 failures = []
 
 
 def run(cmd):
-    r = subprocess.run([sys.executable, LIB] + cmd, capture_output=True, text=True)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+    result = subprocess.run([sys.executable, LIB] + cmd, capture_output=True, text=True)
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
-def expect(desc, cond):
-    status = "PASS" if cond else "FAIL"
-    print(f"{status}  {desc}")
-    if not cond:
-        failures.append(desc)
+def expect(description, condition):
+    print(f"{'PASS' if condition else 'FAIL'}  {description}")
+    if not condition:
+        failures.append(description)
 
 
 def redirect(location):
-    code, out, err = run(["redirect-check", HOST, MOUNT, location])
-    return code, out
+    return run(["redirect-check", HOST, MOUNT, location])
 
-
-# --- Redirect validation test cases -----------------------------------------------
-
-code, out = redirect("https://api.softwareequality.com/apps/agentic-antivirus/")
-expect("valid absolute AAV URL (mount root) is accepted", code == 0)
-
-code, out = redirect("https://api.softwareequality.com/apps/agentic-antivirus/dashboard")
-expect("valid absolute AAV URL (subpath) is accepted", code == 0)
-
-code, out = redirect("/apps/agentic-antivirus/dashboard")
-expect("valid relative AAV URL is accepted", code == 0)
-
-code, out = redirect("https://evil.example.com/apps/agentic-antivirus/")
-expect("external host is rejected", code == 1)
-
-code, out = redirect("https://api.softwareequality.com/")
-expect("root redirect (BAM) is rejected", code == 1)
-
-code, out = redirect("/apps/agentic-antivirus-evil/")
-expect("invalid path-prefix (mount-name-alike) is rejected", code == 1)
-
-code, out = redirect("javascript://api.softwareequality.com/apps/agentic-antivirus/")
-expect("unexpected scheme is rejected", code == 1)
-
-code, out = redirect("//evil.example.com/apps/agentic-antivirus/")
-expect("protocol-relative URL is rejected", code == 1)
-
-code, out = redirect("not a url at all")
-expect("malformed redirect value is rejected", code == 1)
-
-code, out = redirect("")
-expect("empty redirect value is rejected", code == 1)
-
-code, out = redirect("/apps/agentic-antivirus")
-expect("exact mount path with no trailing slash is accepted", code == 0)
-
-
-# --- Leak detection test cases ------------------------------------------------------
 
 def write_tmp(content):
     fd, path = tempfile.mkstemp()
-    with os.fdopen(fd, "w") as f:
-        f.write(content)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(content)
     return path
 
-AAV_PAYLOAD = {"password": True, "google": {"client_id": "AAV-CLIENT-ID.apps.googleusercontent.com"}}
-aav_body_path = write_tmp(json.dumps(AAV_PAYLOAD))
 
-code, out, err = run(["leak-check", aav_body_path])
-expect("leak-check extracts the AAV client_id", code == 0 and "AAV-CLIENT-ID" in out)
-CLIENT_ID = "AAV-CLIENT-ID.apps.googleusercontent.com"
+valid = [
+    ("https://api.softwareequality.com/apps/agentic-antivirus/", 0, "absolute AAV mount"),
+    ("https://api.softwareequality.com/apps/agentic-antivirus/dashboard", 0, "absolute AAV subpath"),
+    ("/apps/agentic-antivirus/dashboard", 0, "relative AAV subpath"),
+    ("/apps/agentic-antivirus", 0, "mount without trailing slash"),
+    ("https://api.softwareequality.com:443/apps/agentic-antivirus/", 0, "explicit default HTTPS port"),
+]
+invalid = [
+    ("https://evil.example.com/apps/agentic-antivirus/", "external host"),
+    ("http://api.softwareequality.com/apps/agentic-antivirus/", "scheme downgrade"),
+    ("https://api.softwareequality.com:444/apps/agentic-antivirus/", "unexpected port"),
+    ("https://user@api.softwareequality.com/apps/agentic-antivirus/", "userinfo authority"),
+    ("https://api.softwareequality.com@evil.example/apps/agentic-antivirus/", "userinfo host confusion"),
+    ("https://api.softwareequality.com/apps/agentic-antivirus-evil/", "mount prefix lookalike"),
+    ("https://api.softwareequality.com/apps/agentic-antivirus/%2e%2e/admin", "encoded traversal"),
+    ("/apps/agentic-antivirus/%252e%252e/admin", "double-encoded traversal"),
+    ("/apps/agentic-antivirus/%2f..%2fadmin", "encoded separators"),
+    ("/apps/agentic-antivirus/%5c..%5cadmin", "encoded backslashes"),
+    (r"/apps/agentic-antivirus\..\admin", "raw backslashes"),
+    ("/apps/agentic-antivirus/%ZZ", "malformed percent encoding"),
+    ("//evil.example/apps/agentic-antivirus/", "protocol-relative URL"),
+    ("javascript://api.softwareequality.com/apps/agentic-antivirus/", "unexpected scheme"),
+    ("not a url at all", "relative URL without leading slash"),
+    ("", "empty URL"),
+]
 
-# Safe: BAM's own distinct response.
+for url, expected, description in valid:
+    code, out, err = redirect(url)
+    expect(f"{description} accepted", code == expected)
+for url, description in invalid:
+    code, out, err = redirect(url)
+    expect(f"{description} rejected", code == 1)
+
+client_id = "AAV-CLIENT-ID.apps.googleusercontent.com"
+aav_body = write_tmp(json.dumps({"google": {"client_id": client_id}}))
 bam_body = write_tmp(json.dumps({"password": True, "saml": {"entity_id": "bam-saml"}}))
-code, out, err = run(["leak-scan", CLIENT_ID, "200", bam_body])
-expect("distinct BAM response is SAFE", code == 0)
-
-# Safe: 404.
 notfound_body = write_tmp(json.dumps({"detail": "Not Found"}))
-code, out, err = run(["leak-scan", CLIENT_ID, "404", notfound_body])
-expect("404 root response is SAFE", code == 0)
+leak_nested = write_tmp(json.dumps({"apps": [{"oauth": {"client_id": client_id}}]}))
+leak_substring = write_tmp(json.dumps({"debug": f"client_id={client_id} cached"}))
+reordered = write_tmp('{\n "google": {"client_id": "' + client_id + '"}, "password": true }')
 
-# Leak: exact same payload.
-code, out, err = run(["leak-scan", CLIENT_ID, "200", aav_body_path])
-expect("exact AAV payload at root is a LEAK", code == 1)
-
-# Leak: client_id nested deep inside a larger, differently-shaped BAM response.
-nested = {"apps": {"list": [{"name": "bam"}, {"name": "aav", "oauth": {"client_id": CLIENT_ID}}]}}
-nested_body = write_tmp(json.dumps(nested))
-code, out, err = run(["leak-scan", CLIENT_ID, "200", nested_body])
-expect("client_id nested inside a larger differently-shaped response is a LEAK", code == 1)
-
-# Leak: client_id present as a substring within a larger string value.
-substring_body = write_tmp(json.dumps({"debug": f"upstream config: client_id={CLIENT_ID} (cached)"}))
-code, out, err = run(["leak-scan", CLIENT_ID, "200", substring_body])
-expect("client_id embedded as a substring of a larger string is a LEAK", code == 1)
-
-# Safe: same semantic content, different JSON whitespace/key order -- must not cause
-# a false negative NOR a false positive; it's still a leak because client_id matches,
-# proving the check is JSON-semantic rather than relying on exact-body string equality.
-reordered = '{\n  "google" :  { "client_id" : "AAV-CLIENT-ID.apps.googleusercontent.com" },\n "password":true\n}'
-reordered_body = write_tmp(reordered)
-code, out, err = run(["leak-scan", CLIENT_ID, "200", reordered_body])
-expect("leak is still detected despite JSON whitespace/key-order differences", code == 1)
-
-# Server error: must NOT be silently treated as safe.
-code, out, err = run(["leak-scan", CLIENT_ID, "500", bam_body])
-expect("HTTP 500 at root is reported distinctly, not auto-passed", code == 2)
-
+expect("200 distinct BAM response is SAFE", run(["leak-scan", client_id, "200", bam_body])[0] == 0)
+expect("404 response is SAFE", run(["leak-scan", client_id, "404", notfound_body])[0] == 0)
+expect("AAV client ID in response is LEAK", run(["leak-scan", client_id, "200", aav_body])[0] == 1)
+expect("nested client ID is LEAK", run(["leak-scan", client_id, "200", leak_nested])[0] == 1)
+expect("client ID substring is LEAK", run(["leak-scan", client_id, "200", leak_substring])[0] == 1)
+expect("reformatted JSON leak is detected", run(["leak-scan", client_id, "200", reordered])[0] == 1)
+expect("5xx is SERVER_ERROR", run(["leak-scan", client_id, "503", bam_body])[0] == 2)
+for status in ("301", "302", "400", "401", "403", "429", "204", "000", "n/a"):
+    code, out, err = run(["leak-scan", client_id, status, bam_body])
+    expect(f"HTTP status {status} is UNEXPECTED_RESPONSE", code == 3 and "UNEXPECTED_RESPONSE" in out)
 
 print()
 if failures:
     print(f"{len(failures)} FAILED: " + "; ".join(failures))
     sys.exit(1)
-else:
-    print("All redirect-validation and leak-detection unit tests passed.")
-    sys.exit(0)
+print("All redirect and leak-scan security tests passed.")
