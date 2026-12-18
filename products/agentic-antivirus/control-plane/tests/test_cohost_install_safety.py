@@ -16,7 +16,7 @@ def test_cohost_installer_requires_a_readable_backup_passphrase_before_migration
     assert '|| [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]' in source[guard:backup]
     assert '8#$PASS_MODE & 077' in source[guard:backup]
     assert 'AAV_OBJECT_STORE_BUCKET' in source[guard:backup]
-    assert "refusing to migrate without a pre-migration backup" in source[guard:backup]
+    assert "refusing to migrate without a verified off-VM backup" in source[guard:backup]
     assert guard < backup < migration
     assert "no pre-migration backup taken" not in source
 
