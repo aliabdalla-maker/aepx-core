@@ -216,11 +216,14 @@ def test_oidc_redirect_callback_requires_csrf_cookie(client, google):
     assert r.status_code == 400
 
 
-def test_unverified_google_email_is_refused(client, google):
+def test_unverified_google_email_is_refused_and_nonce_is_still_consumed(client, google):
     nonce = issue_nonce(client)
-    r = client.post("/v1/auth/oidc",
-                    json={"id_token": token("u@example.com", verified=False, nonce=nonce), "nonce": nonce})
+    credential = token("u@example.com", verified=False, nonce=nonce)
+    r = client.post("/v1/auth/oidc", json={"id_token": credential, "nonce": nonce})
     assert r.status_code == 403
+    replay = client.post("/v1/auth/oidc", json={"id_token": credential, "nonce": nonce})
+    assert replay.status_code == 401
+    assert "replayed OIDC nonce" in replay.text
 
 
 def test_token_for_another_app_is_refused(client, google):
