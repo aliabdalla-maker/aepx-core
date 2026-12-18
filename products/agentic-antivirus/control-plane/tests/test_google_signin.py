@@ -140,6 +140,17 @@ def test_oidc_nonce_endpoint_sets_short_lived_http_only_cookie(client):
     assert "path=/apps/agentic-antivirus/api/v1/auth/oidc/callback" in cookie
 
 
+def test_oidc_nonce_cookie_path_tracks_dedicated_origin(client, monkeypatch):
+    monkeypatch.setattr(auth, "settings", dataclasses.replace(
+        auth.settings, public_base_url="https://aav.softwareequality.com"))
+    response = client.get("/v1/auth/oidc/nonce")
+    assert response.status_code == 200
+    cookie = response.headers["set-cookie"].lower()
+    assert "path=/api/v1/auth/oidc/callback" in cookie
+    assert "domain=" not in cookie
+    assert "httponly" in cookie and "secure" in cookie and "samesite=none" in cookie
+
+
 def test_oidc_redirect_callback_rejects_missing_nonce_cookie(client, google):
     response = client.post(
         "/v1/auth/oidc/callback",
