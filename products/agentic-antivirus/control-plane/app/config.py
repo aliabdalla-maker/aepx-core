@@ -21,10 +21,14 @@ def public_base_url_problem(url: str) -> str:
         return "must be a non-empty URL without surrounding whitespace"
     if "\\" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
         return "contains a backslash or control character"
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return "is a malformed URL"
     if parsed.scheme.lower() not in ("https", "http"):
         return f"must use http or https, got {parsed.scheme or 'no scheme'!r}"
-    if not parsed.hostname:
+    if not hostname:
         return "has no host"
     if parsed.username is not None or parsed.password is not None:
         return "must not contain URL user information"
@@ -40,7 +44,7 @@ def public_base_url_problem(url: str) -> str:
         port = parsed.port
     except ValueError:
         return "contains an invalid port"
-    if parsed.hostname.lower() in ("localhost", "127.0.0.1", "::1"):
+    if hostname.lower() in ("localhost", "127.0.0.1", "::1"):
         return ""
     if parsed.scheme.lower() != "https":
         return f"must use https away from localhost, got {parsed.scheme!r}"
