@@ -50,7 +50,8 @@ def test_providers_lists_google_client_id(client, google):
 
 def test_first_google_signin_creates_verified_account(client, google):
     email = f"g-{uuid.uuid4().hex[:8]}@gmail.com"
-    r = client.post("/v1/auth/oidc", json={"id_token": token(email)})
+    nonce = issue_nonce(client)
+    r = client.post("/v1/auth/oidc", json={"id_token": token(email, nonce=nonce), "nonce": nonce})
     assert r.status_code == 200, r.text
     assert r.json()["created"] is True
     h = {"Authorization": f"Bearer {r.json()['access_token']}"}
@@ -59,14 +60,17 @@ def test_first_google_signin_creates_verified_account(client, google):
     h["X-Tenant-Id"] = me["tenants"][0]["tenant_id"]
     assert client.get("/v1/devices", headers=h).status_code == 200
     # Second sign-in reuses the account
-    again = client.post("/v1/auth/oidc", json={"id_token": token(email)}).json()
+    again_nonce = issue_nonce(client)
+    again = client.post("/v1/auth/oidc",
+                        json={"id_token": token(email, nonce=again_nonce), "nonce": again_nonce}).json()
     assert again["created"] is False
 
 
 def test_google_signin_confirms_existing_password_account(client, google, admin_sql):
     email = f"pw-{uuid.uuid4().hex[:8]}@gmail.com"
     client.post("/v1/auth/register", json={"email": email, "password": "a sufficiently long pw", "organisation": "O"})
-    r = client.post("/v1/auth/oidc", json={"id_token": token(email.upper())})
+    nonce = issue_nonce(client)
+    r = client.post("/v1/auth/oidc", json={"id_token": token(email.upper(), nonce=nonce), "nonce": nonce})
     assert r.status_code == 200 and r.json()["created"] is False
     assert admin_sql("SELECT email_verified FROM aav.users WHERE email = %s", email)[0]["email_verified"] is True
 
@@ -190,10 +194,14 @@ def test_oidc_redirect_callback_requires_csrf_cookie(client, google):
 
 
 def test_unverified_google_email_is_refused(client, google):
-    r = client.post("/v1/auth/oidc", json={"id_token": token("u@example.com", verified=False)})
+    nonce = issue_nonce(client)
+    r = client.post("/v1/auth/oidc",
+                    json={"id_token": token("u@example.com", verified=False, nonce=nonce), "nonce": nonce})
     assert r.status_code == 403
 
 
 def test_token_for_another_app_is_refused(client, google):
-    r = client.post("/v1/auth/oidc", json={"id_token": token("x@gmail.com", aud="someone-else")})
+    nonce = issue_nonce(client)
+    r = client.post("/v1/auth/oidc",
+                    json={"id_token": token("x@gmail.com", aud="someone-else", nonce=nonce), "nonce": nonce})
     assert r.status_code == 401
