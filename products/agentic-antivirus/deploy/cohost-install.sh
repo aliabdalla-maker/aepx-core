@@ -92,7 +92,9 @@ if [ -f /etc/aav/aav.env ]; then
 fi
 
 say "4/6 back up, migrate, build and start (memory capped at about 1.1 GB, plus the optional local model)"
-python3 guard.py >/dev/null 2>&1 || echo "note: guard.py needs docker compose; continuing with explicit caps from compose.cohost.yml"
+# guard.py validates the merged Compose stack and resource/security limits. Any failure is a hard stop;
+# never turn a missing Compose CLI or a failed policy check into permission to deploy.
+python3 guard.py >/dev/null
 # Optional self-hosted LLM (AAV_LLM_LOCAL_MODEL, e.g. qwen2.5:1.5b) only when the VM has the memory for it.
 FILES="-f compose.yml -f compose.cohost.yml"
 if [ -n "${AAV_LLM_LOCAL_MODEL:-}" ]; then
