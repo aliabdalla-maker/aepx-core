@@ -4,6 +4,8 @@
 # Run in OCI Cloud Shell or with an authenticated OCI CLI:  AAV_COMPARTMENT_OCID=ocid1.compartment... ./preflight.sh
 # Evidence (OCI-04, RA-09, DLV-09): the full transcript goes to $AAV_EVIDENCE_DIR/preflight-<UTC>.log.
 # Optional AAV_INSTANCE_OCID adds the boot-volume encryption check (NFR-01).
+# Optional AAV_OBJECT_STORE_BUCKET adds an Object Storage bucket reachability check for the
+# off-VM backup target that backup.sh writes to when the same variable is set (BE-05, OCI-10).
 set -euo pipefail
 EVID=${AAV_EVIDENCE_DIR:-/var/lib/aav/evidence}; mkdir -p "$EVID" 2>/dev/null || EVID=.
 LOG="$EVID/preflight-$(date -u +%Y%m%dT%H%M%SZ).log"
@@ -130,6 +132,14 @@ if [ -n "${AAV_INSTANCE_OCID:-}" ]; then
   echo "8/8 boot volume $BVID encrypted at rest: $KMS; in-transit PV encryption: $TRANSIT"
 else
   echo "8/8 skipped: set AAV_INSTANCE_OCID to record the boot-volume encryption (NFR-01)"
+fi
+if [ -n "${AAV_OBJECT_STORE_BUCKET:-}" ]; then
+  NS=$(oci os ns get --query data --raw-output) || fail "cannot resolve the Object Storage namespace"
+  oci os bucket get --namespace-name "$NS" --bucket-name "$AAV_OBJECT_STORE_BUCKET" >/dev/null 2>&1 \
+    || fail "cannot access configured Object Storage bucket $AAV_OBJECT_STORE_BUCKET in namespace $NS (check AAV_OBJECT_STORE_BUCKET and IAM policy for backups, BE-05/OCI-10)"
+  echo "optional: Object Storage bucket $AAV_OBJECT_STORE_BUCKET verified in namespace $NS (off-VM backups, BE-05/OCI-10)"
+else
+  echo "optional: skipped Object Storage bucket check; set AAV_OBJECT_STORE_BUCKET to verify the off-VM backup target (BE-05/OCI-10)"
 fi
 python3 "$(dirname "$0")/guard.py" >/dev/null || fail "compose guard failed"
 echo "PREFLIGHT PASSED. Nothing was created. Deployment still needs written approval (register RA-10). Evidence: $LOG"
