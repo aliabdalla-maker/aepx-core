@@ -266,7 +266,8 @@ def _oidc_exchange(id_token: str, organisation: str, locale: str, expected_nonce
         raise HTTPException(401, f"invalid id token: {type(exc).__name__}")
     if expected_nonce is not None:
         token_nonce = claims.get("nonce")
-        if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, expected_nonce):
+        if (not isinstance(token_nonce, str) or not token_nonce.isascii()
+                or not expected_nonce.isascii() or not hmac.compare_digest(token_nonce, expected_nonce)):
             raise HTTPException(401, "invalid OIDC nonce")
     if not claims.get("email") or claims.get("email_verified") is not True:
         raise HTTPException(403, "verified email required")
