@@ -269,20 +269,22 @@ def _oidc_exchange(id_token: str, organisation: str, locale: str, expected_nonce
         if (not isinstance(token_nonce, str) or not token_nonce.isascii()
                 or not expected_nonce.isascii() or not hmac.compare_digest(token_nonce, expected_nonce)):
             raise HTTPException(401, "invalid OIDC nonce")
-    if not claims.get("email") or claims.get("email_verified") is not True:
-        raise HTTPException(403, "verified email required")
-    email = claims["email"].lower()
-    with db.global_tx() as cur:
-        if expected_nonce is not None:
-            nonce_hash = hashlib.sha256(expected_nonce.encode("utf-8")).hexdigest()
-            cur.execute(
+        # Consume in its own committed transaction. A later account-policy denial or session
+        # creation failure must not roll the nonce back and make the signed ID token replayable.
+        nonce_hash = hashlib.sha256(expected_nonce.encode("utf-8")).hexdigest()
+        with db.global_tx() as nonce_cur:
+            nonce_cur.execute(
                 "UPDATE aav.oidc_nonces SET consumed_at = now() "
                 "WHERE nonce_hash = %s AND consumed_at IS NULL AND expires_at > now() "
                 "RETURNING nonce_hash",
                 (nonce_hash,),
             )
-            if not cur.fetchone():
+            if not nonce_cur.fetchone():
                 raise HTTPException(401, "expired or replayed OIDC nonce")
+    if not claims.get("email") or claims.get("email_verified") is not True:
+        raise HTTPException(403, "verified email required")
+    email = claims["email"].lower()
+    with db.global_tx() as cur:
         cur.execute("SELECT id FROM aav.users WHERE (oidc_subject = %s OR email = %s) AND deleted_at IS NULL",
                     (f"{claims['iss']}|{claims['sub']}", email))
         row = cur.fetchone()
