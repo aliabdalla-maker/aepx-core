@@ -111,14 +111,23 @@ AAV_BUILD_SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); expo
 echo "building $AAV_BUILD_SHA"
 $DC up -d postgres
 for i in $(seq 1 30); do $DC exec -T postgres pg_isready -U aav_owner -d aav >/dev/null 2>&1 && break; sleep 2; done
-# Never migrate a production/co-host database without a recoverable encrypted backup.
-# deploy.sh already enforces this for production; keep the one-time cohost installer equally safe.
-if [ -z "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] || [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE}" ] || [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE}" ]; then
-  echo "AAV_BACKUP_PASSPHRASE_FILE must name a non-empty, readable passphrase file; refusing to migrate without a pre-migration backup." >&2
-  echo "Create /etc/aav/backup.pass, store a separate secure copy off this VM, set mode 600, and configure AAV_BACKUP_PASSPHRASE_FILE in /etc/aav/aav.env." >&2
+# Never migrate a production/co-host database without a verified encrypted off-VM backup.
+if [ -z "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] || [ -L "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -f "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]; then
+  echo "AAV_BACKUP_PASSPHRASE_FILE must name a non-empty readable regular file, not a symlink." >&2
   exit 4
 fi
-./backup.sh || { echo "pre-migration backup failed; stopping before any schema change" >&2; exit 1; }
+read -r PASS_UID PASS_MODE < <(stat -c '%u %a' "$AAV_BACKUP_PASSPHRASE_FILE")
+if [ "$PASS_UID" != "0" ] || (( 8#$PASS_MODE & 077 )); then
+  echo "Backup passphrase file must be root-owned and have no group/world permissions (chmod 600)." >&2
+  exit 4
+fi
+for name in AAV_OBJECT_STORE_ENDPOINT AAV_OBJECT_STORE_REGION AAV_OBJECT_STORE_BUCKET AAV_OBJECT_STORE_ACCESS_KEY AAV_OBJECT_STORE_SECRET_KEY; do
+  if [ -z "${!name:-}" ]; then
+    echo "$name is required; refusing to migrate without a verified off-VM backup." >&2
+    exit 5
+  fi
+done
+./backup.sh || { echo "pre-migration backup or off-VM verification failed; stopping before any schema change" >&2; exit 1; }
 $DC exec -T postgres sh -s < migrate.sh
 $DC up -d --build
 if [ -n "${AAV_OLLAMA_URL:-}" ]; then
