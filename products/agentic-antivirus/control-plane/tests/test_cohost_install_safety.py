@@ -11,8 +11,11 @@ def test_cohost_installer_requires_a_readable_backup_passphrase_before_migration
     backup = source.index("./backup.sh", guard)
     migration = source.index("< migrate.sh", backup)
 
-    assert '|| [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE}" ]' in source[guard:backup]
-    assert '|| [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE}" ]' in source[guard:backup]
+    assert '|| [ -L "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]' in source[guard:backup]
+    assert '|| [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]' in source[guard:backup]
+    assert '|| [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]' in source[guard:backup]
+    assert '8#$PASS_MODE & 077' in source[guard:backup]
+    assert 'AAV_OBJECT_STORE_BUCKET' in source[guard:backup]
     assert "refusing to migrate without a pre-migration backup" in source[guard:backup]
     assert guard < backup < migration
     assert "no pre-migration backup taken" not in source
