@@ -10,9 +10,9 @@ runs the real `preflight.sh` (via `bash`) against a fake `oci` binary
 property below is proven against the script's actual control flow, not re-described in English.
 
 Nothing here touches a real OCI tenancy, a real OCI API, or costs anything: the fake `oci` on PATH
-never makes a network call. guard.py (invoked by preflight.sh's last line) does run for real
-against the repository's real compose files, which needs a real Docker Engine -- tests are skipped
-if one isn't reachable, the same BLOCKED-test convention used elsewhere in this suite.
+never makes a network call. The final guard.py step validates the repository's real Compose files
+and needs Docker. Only success-path tests that reach that step are skipped without Docker;
+fail-closed tests exit earlier and always run.
 """
 from __future__ import annotations
 
@@ -38,6 +38,8 @@ INACTIVE_CHILD = "ocid1.compartment.oc1..aaaaaaaadeletedchild"
 REGION = "uk-london-1"
 AD1 = "abcd:UK-LONDON-1-AD-1"
 AD2 = "abcd:UK-LONDON-1-AD-2"
+OBJECT_STORE_BUCKET = "aav-backups-bucket"
+OBJECT_STORE_NAMESPACE = "axquporirqz"
 
 
 def _docker_available() -> bool:
@@ -47,10 +49,12 @@ def _docker_available() -> bool:
         return False
 
 
-pytestmark = pytest.mark.skipif(
+# Only tests that reach the final guard.py / docker compose config step need Docker.
+# Fail-closed scenarios exit earlier and must always run, even without a Docker daemon.
+needs_docker = pytest.mark.skipif(
     not _docker_available(),
-    reason="BLOCKED: preflight.sh's final guard.py step needs a reachable Docker Engine "
-           "(docker compose config); no Docker daemon is reachable in this environment right now.",
+    reason="BLOCKED: this success-path scenario reaches preflight.sh's final guard.py step, "
+           "which needs a reachable Docker Engine (docker compose config).",
 )
 
 
@@ -92,6 +96,10 @@ def base_scenario() -> dict:
         },
         "lb.load-balancer.list": {TENANCY: [], TARGET_COMPARTMENT: [], CHILD_A: [], CHILD_B: []},
         "compute.instance.list": {TENANCY: [], TARGET_COMPARTMENT: [], CHILD_A: [], CHILD_B: []},
+        # Only consulted when AAV_OBJECT_STORE_BUCKET is set in the test's extra_env (see the
+        # object-storage tests below) -- preflight.sh skips this check entirely otherwise.
+        "os.ns.get": {"default": OBJECT_STORE_NAMESPACE},
+        "os.bucket.get": {"default": {"name": OBJECT_STORE_BUCKET, "namespace": OBJECT_STORE_NAMESPACE}},
     }
     # Expected totals with this base scenario: BV = 10 + 5 = 15 GB (tenancy/target empty, inactive
     # child never queried). BOOT = 20 + 15 = 35 GB. TOTAL = 50 GB (<= 150, passes).
@@ -143,6 +151,7 @@ def run_preflight(scenario: dict, mock_oci_path: Path, tmp_path: Path, *, extra_
 
 # --- Happy path + totals (proves no double-counting, every compartment/AD actually reached) -----
 
+@needs_docker
 def test_happy_path_passes_and_reports_the_hand_computed_tenancy_wide_total(mock_oci_path, tmp_path):
     result = run_preflight(base_scenario(), mock_oci_path, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -151,6 +160,7 @@ def test_happy_path_passes_and_reports_the_hand_computed_tenancy_wide_total(mock
     assert "tenancy-wide storage in uk-london-1: 50 GB (block: 15 GB, boot: 35 GB" in result.stdout
 
 
+@needs_docker
 def test_inactive_compartment_is_never_queried_for_resources(mock_oci_path, tmp_path):
     """DELETED-state compartments returned by iam.compartment.list must be excluded from every
     resource query, not merely from the final count. Proven here, not just asserted, by making
@@ -168,6 +178,7 @@ def test_inactive_compartment_is_never_queried_for_resources(mock_oci_path, tmp_
     assert "PREFLIGHT PASSED" in result.stdout
 
 
+@needs_docker
 def test_duplicate_compartment_ids_in_the_tree_are_not_double_counted(mock_oci_path, tmp_path):
     """dict.fromkeys() in preflight.sh's compartment-id parsing is what dedupes a compartment that
     the IAM API happens to list more than once. This proves the storage total does not change
@@ -187,6 +198,7 @@ def test_duplicate_compartment_ids_in_the_tree_are_not_double_counted(mock_oci_p
         "queried (and counted) once per *listing*, not once per unique compartment")
 
 
+@needs_docker
 def test_every_non_terminated_block_volume_lifecycle_state_is_counted(mock_oci_path, tmp_path):
     """The exact defect #493 fixes: the old script counted only AVAILABLE volumes. PROVISIONING,
     RESTORING and FAULTY volumes are real, billable storage and must be counted too."""
@@ -203,6 +215,7 @@ def test_every_non_terminated_block_volume_lifecycle_state_is_counted(mock_oci_p
     assert "block: 27 GB, boot: 35 GB" in result.stdout
 
 
+@needs_docker
 def test_terminated_and_terminating_volumes_are_excluded(mock_oci_path, tmp_path):
     scenario = base_scenario()
     scenario["bv.volume.list"][CHILD_A] = [
@@ -216,6 +229,7 @@ def test_terminated_and_terminating_volumes_are_excluded(mock_oci_path, tmp_path
         "a TERMINATED/TERMINATING volume's size leaked into the total")
 
 
+@needs_docker
 def test_boot_volumes_are_summed_across_every_availability_domain(mock_oci_path, tmp_path):
     """If the script only checked one AD (the original defect), a boot volume parked in the
     *other* AD for the same compartment would silently vanish from the total."""
@@ -227,6 +241,7 @@ def test_boot_volumes_are_summed_across_every_availability_domain(mock_oci_path,
     assert "block: 15 GB, boot: 75 GB" in result.stdout
 
 
+@needs_docker
 def test_an_empty_compartment_tree_still_inventories_the_tenancy_root(mock_oci_path, tmp_path):
     """Pagination/empty-response handling: iam.compartment.list returning zero child compartments
     must not crash the parser or silently skip the tenancy root itself."""
@@ -337,6 +352,7 @@ def test_fails_when_a_non_free_instance_is_running_in_any_compartment_not_only_t
 
 # --- Tenancy resolution (the other defect #493 fixes) --------------------------------------------
 
+@needs_docker
 def test_tenancy_is_resolved_from_the_oci_cli_config_file_when_no_env_var_is_set(mock_oci_path, tmp_path):
     """Covers the awk-based [profile] section parser directly, not just the env-var shortcut every
     other test in this file uses. A wrong resolution would ask the mock for data keyed to the
@@ -376,3 +392,47 @@ def test_fails_closed_when_tenancy_cannot_be_resolved_at_all(mock_oci_path, tmp_
     )
     assert result.returncode != 0
     assert "cannot resolve tenancy OCID" in (result.stdout + result.stderr)
+
+
+# --- Object Storage backup-bucket reachability (optional, gated on AAV_OBJECT_STORE_BUCKET) ------
+
+@needs_docker
+def test_object_storage_bucket_check_is_skipped_when_not_configured(mock_oci_path, tmp_path):
+    """backup.sh only attempts an off-VM copy when AAV_OBJECT_STORE_BUCKET is set, so preflight.sh
+    must not require it either -- the base scenario never sets it, and every other test in this
+    file relies on that to still pass."""
+    result = run_preflight(base_scenario(), mock_oci_path, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "optional: skipped Object Storage bucket check" in result.stdout
+
+
+@needs_docker
+def test_object_storage_bucket_is_verified_when_configured(mock_oci_path, tmp_path):
+    result = run_preflight(base_scenario(), mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"optional: Object Storage bucket {OBJECT_STORE_BUCKET} verified in namespace {OBJECT_STORE_NAMESPACE}" \
+        in result.stdout
+
+
+def test_fails_closed_when_the_configured_object_storage_bucket_is_unreachable(mock_oci_path, tmp_path):
+    """The exact gap this check closes: before it existed, a misconfigured or inaccessible backup
+    bucket was never noticed until backup.sh's own off-VM copy step failed (logged as a WARNING,
+    not a stop) -- possibly long after deployment. preflight.sh must catch this up front instead."""
+    scenario = base_scenario()
+    scenario["os.bucket.get"]["default"] = "__fail__"
+    result = run_preflight(scenario, mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode != 0
+    assert "PREFLIGHT PASSED" not in result.stdout
+    assert f"STOP: cannot access configured Object Storage bucket {OBJECT_STORE_BUCKET}" in (
+        result.stdout + result.stderr)
+
+
+def test_fails_closed_when_the_object_storage_namespace_cannot_be_resolved(mock_oci_path, tmp_path):
+    scenario = base_scenario()
+    scenario["os.ns.get"]["default"] = "__fail__"
+    result = run_preflight(scenario, mock_oci_path, tmp_path,
+                            extra_env={"AAV_OBJECT_STORE_BUCKET": OBJECT_STORE_BUCKET})
+    assert result.returncode != 0
+    assert "STOP: cannot resolve the Object Storage namespace" in (result.stdout + result.stderr)
