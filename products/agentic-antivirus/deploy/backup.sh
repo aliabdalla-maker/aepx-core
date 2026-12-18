@@ -7,11 +7,11 @@ OUT=${AAV_BACKUP_DIR:-/var/backups/aav}
 install -d -m 700 "$OUT"
 
 PASS_FILE=${AAV_BACKUP_PASSPHRASE_FILE:-}
-if [ -z "$PASS_FILE" ] || [ -L "$PASS_FILE" ] || [ ! -f "$PASS_FILE" ] || [ ! -s "$PASS_FILE" ] || [ ! -r "$PASS_FILE" ]; then
+if [ -z "$PASS_FILE" ] || [[ "$PASS_FILE" != /* ]] || [ -L "$PASS_FILE" ] || [ ! -f "$PASS_FILE" ] || [ ! -s "$PASS_FILE" ] || [ ! -r "$PASS_FILE" ]; then
   echo "STOP: AAV_BACKUP_PASSPHRASE_FILE must be a non-empty readable regular file, not a symlink." >&2
   exit 4
 fi
-read -r PASS_UID PASS_MODE < <(stat -c '%u %a' "$PASS_FILE")
+read -r PASS_UID PASS_MODE < <(stat -c '%u %a' -- "$PASS_FILE")
 if [ "$PASS_UID" != "0" ] || (( 8#$PASS_MODE & 077 )); then
   echo "STOP: backup passphrase file must be root-owned and have no group/world permissions (use chmod 600)." >&2
   exit 4
