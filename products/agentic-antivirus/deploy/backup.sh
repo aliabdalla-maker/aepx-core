@@ -26,7 +26,7 @@ for name in AAV_OBJECT_STORE_ENDPOINT AAV_OBJECT_STORE_REGION AAV_OBJECT_STORE_B
   fi
 done
 
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$-${RANDOM}"
 NAME="aav-$STAMP.dump.enc"
 FINAL="$OUT/$NAME"
 TMP=$(mktemp "$OUT/.aav-$STAMP.XXXXXX")
