@@ -25,10 +25,19 @@ def google(monkeypatch):
     monkeypatch.setattr(auth, "_jwks", lambda url: FakeJWKS())
 
 
-def token(email, verified=True, aud=AUD, sub=None, name="Test Person"):
+def token(email, verified=True, aud=AUD, sub=None, name="Test Person", nonce=None):
     now = int(time.time())
-    return jwt.encode({"iss": ISS, "aud": aud, "sub": sub or uuid.uuid4().hex, "email": email,
-                       "email_verified": verified, "name": name, "iat": now, "exp": now + 600}, KEY, algorithm="RS256")
+    claims = {"iss": ISS, "aud": aud, "sub": sub or uuid.uuid4().hex, "email": email,
+              "email_verified": verified, "name": name, "iat": now, "exp": now + 600}
+    if nonce is not None:
+        claims["nonce"] = nonce
+    return jwt.encode(claims, KEY, algorithm="RS256")
+
+
+def issue_nonce(client):
+    response = client.get("/v1/auth/oidc/nonce")
+    assert response.status_code == 200, response.text
+    return response.json()["nonce"]
 
 
 def test_providers_hidden_until_configured(client):
@@ -67,9 +76,10 @@ def test_oidc_redirect_callback_establishes_session(client, google):
     (form field and cookie). The handoff page carries a working bearer token, no token in any URL."""
     import re
     email = f"gr-{uuid.uuid4().hex[:8]}@gmail.com"
+    nonce = issue_nonce(client)
     r = client.post("/v1/auth/oidc/callback",
-                    data={"credential": token(email), "g_csrf_token": "csrf-abc"},
-                    headers={"Cookie": "g_csrf_token=csrf-abc"})
+                    data={"credential": token(email, nonce=nonce), "g_csrf_token": "csrf-abc"},
+                    headers={"Cookie": f"g_csrf_token=csrf-abc; aav_oidc_nonce={nonce}"})
     assert r.status_code == 200, r.text
     assert "text/html" in r.headers["content-type"]
     assert "Content-Security-Policy" in r.headers and "no-store" in r.headers.get("cache-control", "")
@@ -87,10 +97,11 @@ def test_oidc_handoff_keeps_api_and_return_urls_inside_aav_mount(client, google,
     app_base = "https://api.softwareequality.com/apps/agentic-antivirus"
     monkeypatch.setattr(auth, "settings", dataclasses.replace(auth.settings, public_base_url=app_base))
     email = f"mount-{uuid.uuid4().hex[:8]}@gmail.com"
+    nonce = issue_nonce(client)
     response = client.post(
         "/v1/auth/oidc/callback",
-        data={"credential": token(email), "g_csrf_token": "csrf-mount"},
-        headers={"Cookie": "g_csrf_token=csrf-mount"},
+        data={"credential": token(email, nonce=nonce), "g_csrf_token": "csrf-mount"},
+        headers={"Cookie": f"g_csrf_token=csrf-mount; aav_oidc_nonce={nonce}"},
     )
     assert response.status_code == 200, response.text
     assert f'var appBase = "{app_base}";' in response.text
@@ -105,12 +116,66 @@ def test_oidc_redirect_callback_fails_closed_when_public_base_url_is_invalid(cli
     monkeypatch.setattr(auth, "settings", dataclasses.replace(auth.settings, public_base_url=""))
     response = client.post(
         "/v1/auth/oidc/callback",
-        data={"credential": token("invalid-base@gmail.com"), "g_csrf_token": "csrf-invalid-base"},
-        headers={"Cookie": "g_csrf_token=csrf-invalid-base"},
+        data={"credential": token("invalid-base@gmail.com", nonce="nonce-invalid-base"),
+              "g_csrf_token": "csrf-invalid-base"},
+        headers={"Cookie": "g_csrf_token=csrf-invalid-base; aav_oidc_nonce=nonce-invalid-base"},
     )
     assert response.status_code == 500
     assert "AAV public base URL is invalid" in response.text
 
+
+
+def test_oidc_nonce_endpoint_sets_short_lived_http_only_cookie(client):
+    response = client.get("/v1/auth/oidc/nonce")
+    assert response.status_code == 200
+    assert len(response.json()["nonce"]) >= 32
+    cookie = response.headers["set-cookie"].lower()
+    assert "aav_oidc_nonce=" in cookie
+    assert "httponly" in cookie and "secure" in cookie and "samesite=none" in cookie
+    assert "max-age=300" in cookie
+    assert "path=/apps/agentic-antivirus/api/v1/auth/oidc/callback" in cookie
+
+
+def test_oidc_redirect_callback_rejects_missing_nonce_cookie(client, google):
+    response = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": token("missing-nonce@gmail.com", nonce="some-nonce"),
+              "g_csrf_token": "csrf-missing-nonce"},
+        headers={"Cookie": "g_csrf_token=csrf-missing-nonce"},
+    )
+    assert response.status_code == 400
+    assert "nonce cookie" in response.text
+
+
+def test_oidc_redirect_callback_rejects_nonce_mismatch(client, google):
+    nonce = issue_nonce(client)
+    response = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": token("nonce-mismatch@gmail.com", nonce="wrong-nonce"),
+              "g_csrf_token": "csrf-nonce-mismatch"},
+        headers={"Cookie": f"g_csrf_token=csrf-nonce-mismatch; aav_oidc_nonce={nonce}"},
+    )
+    assert response.status_code == 401
+    assert "invalid OIDC nonce" in response.text
+
+
+def test_oidc_redirect_callback_nonce_is_one_time_and_replay_is_rejected(client, google):
+    nonce = issue_nonce(client)
+    credential = token(f"nonce-replay-{uuid.uuid4().hex[:8]}@gmail.com", nonce=nonce)
+    cookies = f"g_csrf_token=csrf-nonce-replay; aav_oidc_nonce={nonce}"
+    first = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": credential, "g_csrf_token": "csrf-nonce-replay"},
+        headers={"Cookie": cookies},
+    )
+    assert first.status_code == 200, first.text
+    second = client.post(
+        "/v1/auth/oidc/callback",
+        data={"credential": credential, "g_csrf_token": "csrf-nonce-replay"},
+        headers={"Cookie": cookies},
+    )
+    assert second.status_code == 401
+    assert "replayed OIDC nonce" in second.text
 
 def test_oidc_redirect_callback_rejects_csrf_mismatch(client, google):
     r = client.post("/v1/auth/oidc/callback",
