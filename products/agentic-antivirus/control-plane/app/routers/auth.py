@@ -119,6 +119,7 @@ class AcceptInviteIn(BaseModel):
 
 class OidcIn(BaseModel):
     id_token: str
+    nonce: str = Field(min_length=16, max_length=512)
     # Used only when this sign-in creates the account (open registration); defaults to the person's name.
     organisation: str = Field(default="", max_length=200)
     locale: str = Field(default="en", max_length=20)
@@ -309,8 +310,9 @@ def _oidc_exchange(id_token: str, organisation: str, locale: str, expected_nonce
 
 
 @router.get("/oidc/nonce")
-def oidc_nonce():
-    """Issue a short-lived, one-use nonce for the Google Identity Services redirect flow."""
+def oidc_nonce(request: Request):
+    """Issue a short-lived, one-use nonce for Google Identity Services."""
+    _rate_limit(f"oidc-nonce:ip:{_client_ip(request)}", settings.rate_limit_max_per_ip, settings.rate_limit_window_s)
     problem = public_base_url_problem(settings.public_base_url)
     if problem:
         raise HTTPException(500, f"AAV public base URL is invalid: {problem}")
@@ -337,7 +339,7 @@ def oidc_nonce():
 @router.post("/oidc")
 def oidc_login(body: OidcIn):
     """Exchange a verified OIDC ID token (e.g. Google) for a session. Requires AAV_OIDC_* config."""
-    return _oidc_exchange(body.id_token, body.organisation, body.locale)
+    return _oidc_exchange(body.id_token, body.organisation, body.locale, expected_nonce=body.nonce)
 
 
 # Minimal page returned after a redirect-mode (ux_mode=redirect) Google sign-in. The app is
