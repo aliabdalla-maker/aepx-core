@@ -66,6 +66,9 @@ AAV_SIGNING_KEY_PATH=/etc/aav/signing_key.pem
 #AAV_SMTP_USER=
 #AAV_SMTP_PASSWORD_FILE=
 #AAV_MAIL_FROM=
+# Encrypted pre-migration backup is mandatory. Create this file with a strong random passphrase,
+# keep a separate copy outside this VM, chmod 600 /etc/aav/backup.pass, then uncomment:
+#AAV_BACKUP_PASSPHRASE_FILE=/etc/aav/backup.pass
 EOF
   echo "generated /etc/aav/aav.env (outbound mail left unconfigured -- see the comments in the file)"
 else echo "keeping existing /etc/aav/aav.env"; fi
@@ -106,9 +109,14 @@ AAV_BUILD_SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown); expo
 echo "building $AAV_BUILD_SHA"
 $DC up -d postgres
 for i in $(seq 1 30); do $DC exec -T postgres pg_isready -U aav_owner -d aav >/dev/null 2>&1 && break; sleep 2; done
-if [ -n "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] && [ -f "${AAV_BACKUP_PASSPHRASE_FILE}" ]; then
-  ./backup.sh || { echo "pre-migration backup failed; stopping before any schema change" >&2; exit 1; }
-else echo "note: AAV_BACKUP_PASSPHRASE_FILE not set; no pre-migration backup taken"; fi
+# Never migrate a production/co-host database without a recoverable encrypted backup.
+# deploy.sh already enforces this for production; keep the one-time cohost installer equally safe.
+if [ -z "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] || [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE}" ] || [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE}" ]; then
+  echo "AAV_BACKUP_PASSPHRASE_FILE must name a non-empty, readable passphrase file; refusing to migrate without a pre-migration backup." >&2
+  echo "Create /etc/aav/backup.pass, store a separate secure copy off this VM, set mode 600, and configure AAV_BACKUP_PASSPHRASE_FILE in /etc/aav/aav.env." >&2
+  exit 4
+fi
+./backup.sh || { echo "pre-migration backup failed; stopping before any schema change" >&2; exit 1; }
 $DC exec -T postgres sh -s < migrate.sh
 $DC up -d --build
 if [ -n "${AAV_OLLAMA_URL:-}" ]; then
