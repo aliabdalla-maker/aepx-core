@@ -8,8 +8,8 @@ import secrets
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
 from urllib.parse import urlparse
+from uuid import UUID
 
 import httpx
 import jwt
