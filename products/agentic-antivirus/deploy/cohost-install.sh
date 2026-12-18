@@ -112,11 +112,11 @@ echo "building $AAV_BUILD_SHA"
 $DC up -d postgres
 for i in $(seq 1 30); do $DC exec -T postgres pg_isready -U aav_owner -d aav >/dev/null 2>&1 && break; sleep 2; done
 # Never migrate a production/co-host database without a verified encrypted off-VM backup.
-if [ -z "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] || [ -L "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -f "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]; then
+if [ -z "${AAV_BACKUP_PASSPHRASE_FILE:-}" ] || [[ "${AAV_BACKUP_PASSPHRASE_FILE:-}" != /* ]] || [ -L "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -f "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -s "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ] || [ ! -r "${AAV_BACKUP_PASSPHRASE_FILE:-/nonexistent}" ]; then
   echo "AAV_BACKUP_PASSPHRASE_FILE must name a non-empty readable regular file, not a symlink." >&2
   exit 4
 fi
-read -r PASS_UID PASS_MODE < <(stat -c '%u %a' "$AAV_BACKUP_PASSPHRASE_FILE")
+read -r PASS_UID PASS_MODE < <(stat -c '%u %a' -- "$AAV_BACKUP_PASSPHRASE_FILE")
 if [ "$PASS_UID" != "0" ] || (( 8#$PASS_MODE & 077 )); then
   echo "Backup passphrase file must be root-owned and have no group/world permissions (chmod 600)." >&2
   exit 4
