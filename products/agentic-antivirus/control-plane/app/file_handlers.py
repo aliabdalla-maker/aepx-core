@@ -2,9 +2,23 @@
 
 Every handler reads a stored, already malware-scanned blob and never executes or renders it server-side:
 - Office Open XML (docx, xlsx, pptx): text / cell extraction from the package XML.
-  Hardened against zip bombs (member count, per-member and total inflated-size caps) and XML entity attacks
-  (parsed with defusedxml; DTDs, entity expansion and external references are all structurally refused,
-  not detected by a pre-parse byte-pattern check that encoding could evade).
+  Hardened against zip bombs and XML entity attacks:
+    * Member count, per-member and aggregate-size caps are enforced against the ACTUAL bytes a
+      member decompresses to as it is streamed out (see _Pkg._read_bounded), not only against
+      the file_size a member declares in the ZIP central directory. A crafted archive can
+      understate that declared size while its compressed data inflates to far more -- relying on
+      the declared value alone (as an earlier revision of this module did, via a single
+      sum(i.file_size for i in infos) check before anything was read) would let such an archive
+      pass the check and then be decompressed in full before any limit applied.
+    * A cheap declared-size check still runs first in __init__ (member count, declared aggregate
+      size, duplicate member names) so an obviously-oversized or obviously-ambiguous archive is
+      rejected before any member is opened at all; it is a fast-reject heuristic layered in front
+      of the real, streaming enforcement, not a replacement for it. A declared-compression-ratio
+      check was deliberately left out -- see the comment above _Pkg.__init__'s duplicate-name
+      check for why.
+    * XML is parsed with defusedxml; DTDs, entity expansion and external references are all
+      structurally refused, not detected by a pre-parse byte-pattern check that encoding
+      (UTF-16, numeric character references, mixed case) could evade.
 - Archives (zip, tar, gzip): a listing of entries only; nothing is extracted to disk.
 - PDF, images, audio, video: served inline with their real MIME type, nosniff and a restrictive CSP, so the
   browser's own sandboxed viewer or media player renders them.
@@ -36,6 +50,7 @@ MAX_TOTAL_BYTES = 60 * 1024 * 1024
 MAX_LIST = 1000
 MAX_ROWS = 5000
 MAX_TEXT = 1024 * 1024
+_READ_CHUNK_BYTES = 256 * 1024
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -56,17 +71,55 @@ class _Pkg:
         infos = self.z.infolist()
         if len(infos) > MAX_MEMBERS:
             raise HandlerError("too many members in package")
+        names_seen: set[str] = set()
+        for i in infos:
+            if i.filename in names_seen:
+                # Two entries sharing a name is itself a known zip-parser confusion vector
+                # (different tools -- or this process at different times -- can disagree on
+                # which one "wins"), so it is rejected outright rather than silently picking one.
+                raise HandlerError(f"duplicate member name {i.filename!r} in package")
+            names_seen.add(i.filename)
+        # A declared-compression-ratio check was deliberately NOT added here: legitimate,
+        # highly-repetitive XML (deep indentation, runs of whitespace, repeated boilerplate
+        # elements) can legitimately compress at ratios in the hundreds-to-thousands, so any
+        # fixed ratio threshold either misses real zip bombs or flags real documents. The
+        # streaming cap in _read_bounded below is what actually bounds memory, against the real
+        # decompressed byte count rather than a declared ratio, so it isn't fooled either way.
+        #
+        # Fast-reject heuristic on declared sizes only -- see module docstring. The real limit is
+        # enforced in _read_bounded against bytes actually decompressed, because file_size here
+        # is attacker-controlled metadata, not a guarantee.
         if sum(i.file_size for i in infos) > MAX_TOTAL_BYTES:
             raise HandlerError("package inflates beyond the safety limit")
-        self.names = {i.filename for i in infos}
+        self.names = names_seen
+        self._total_read = 0
+
+    def _read_bounded(self, name: str, limit: int) -> bytes:
+        """Read a package member, enforcing `limit` (and the package-wide MAX_TOTAL_BYTES)
+        against the actual decompressed byte count as it streams out of the ZIP, rather than
+        against the member's declared file_size. zipfile.read() happily decompresses a member
+        fully into memory regardless of what its declared size says, so a member whose true
+        decompressed size is far larger than it claims would otherwise be read to completion
+        -- and held in memory in full -- before any check ran. Reading incrementally means an
+        oversized member is caught, and the read aborted, partway through."""
+        chunks: list[bytes] = []
+        total = 0
+        with self.z.open(name) as member:
+            while True:
+                chunk = member.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit or self._total_read + total > MAX_TOTAL_BYTES:
+                    raise HandlerError(f"part {name} exceeds the safety limit")
+                chunks.append(chunk)
+        self._total_read += total
+        return b"".join(chunks)
 
     def xml(self, name: str) -> Element:
         if name not in self.names:
             raise HandlerError(f"missing part {name}")
-        info = self.z.getinfo(name)
-        if info.file_size > MAX_MEMBER_BYTES:
-            raise HandlerError(f"part {name} exceeds the safety limit")
-        data = self.z.read(name)
+        data = self._read_bounded(name, MAX_MEMBER_BYTES)
         try:
             # defusedxml structurally rejects DTDs, entity expansion and external
             # references regardless of encoding or how the DOCTYPE is spelled, rather
