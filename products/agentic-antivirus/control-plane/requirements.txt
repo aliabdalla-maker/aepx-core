@@ -1,6 +1,7 @@
 fastapi==0.164.0
 uvicorn[standard]==0.54.0
 psycopg[binary]==3.3.9
+pglast==8.9
 pydantic[email]==2.13.5
 argon2-cffi==25.1.0
 cryptography==50.0.1
