@@ -21,8 +21,18 @@ from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
 import httpx
+import defusedxml.ElementTree as DET
+from defusedxml.common import DefusedXmlException
+from xml.etree.ElementTree import ParseError
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+# ListObjectsV2 responses come from the configured object-store endpoint, which is trusted
+# infrastructure, not a direct user upload. Still parsed defensively: a compromised or
+# misconfigured endpoint, or a response fetched via a proxy/redirect, should not be able to
+# hand this process an XML bomb or entity-expansion payload. Bounded to a generous size for a
+# single ListObjectsV2 page (max-keys is capped well below this in practice).
+MAX_LIST_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class ObjectStoreError(RuntimeError):
@@ -107,7 +117,6 @@ class ObjectStore:
 
     def list(self, prefix: str = "", max_keys: int = 1000) -> list[dict]:
         """ListObjectsV2 under prefix: [{key, size, last_modified (datetime)}]."""
-        from xml.etree import ElementTree as ET
         q = "&".join(f"{k}={quote(str(v), safe='-_.~')}" for k, v in
                      sorted({"list-type": 2, "max-keys": max_keys, "prefix": prefix}.items()))
         url = f"{self.endpoint}/{quote(self.bucket)}?{q}"
@@ -116,10 +125,18 @@ class ObjectStore:
         r = self.http.get(url, headers=headers)
         if r.status_code != 200:
             raise ObjectStoreError(f"LIST {prefix}: HTTP {r.status_code}")
+        if len(r.content) > MAX_LIST_RESPONSE_BYTES:
+            raise ObjectStoreError(f"LIST {prefix}: response exceeds the safety limit")
         ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-        if b"<!DOCTYPE" in r.content[:200].upper():
-            raise ObjectStoreError("unexpected document type")
-        root = ET.fromstring(r.content)
+        try:
+            # Structurally rejects DTDs, entity expansion and external references, rather than
+            # relying on a pre-parse byte-pattern check for "<!DOCTYPE" that encoding or casing
+            # tricks could evade.
+            root = DET.fromstring(r.content, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+        except DefusedXmlException as exc:
+            raise ObjectStoreError(f"LIST {prefix}: response contains a disallowed DTD, entity or external reference") from exc
+        except ParseError as exc:
+            raise ObjectStoreError(f"LIST {prefix}: response is not well-formed XML") from exc
         out = []
         for c in root.findall("s3:Contents", ns) or root.findall("Contents"):
             def t(tag):
