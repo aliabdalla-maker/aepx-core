@@ -1,9 +1,10 @@
 """Verified format handlers for the virtual file system (VFS-07, VFS-08).
 
 Every handler reads a stored, already malware-scanned blob and never executes or renders it server-side:
-- Office Open XML (docx, xlsx, pptx): text / cell extraction from the package XML with the standard library.
+- Office Open XML (docx, xlsx, pptx): text / cell extraction from the package XML.
   Hardened against zip bombs (member count, per-member and total inflated-size caps) and XML entity attacks
-  (any DOCTYPE is refused before parsing).
+  (parsed with defusedxml; DTDs, entity expansion and external references are all structurally refused,
+  not detected by a pre-parse byte-pattern check that encoding could evade).
 - Archives (zip, tar, gzip): a listing of entries only; nothing is extracted to disk.
 - PDF, images, audio, video: served inline with their real MIME type, nosniff and a restrictive CSP, so the
   browser's own sandboxed viewer or media player renders them.
@@ -17,7 +18,10 @@ import re
 import tarfile
 import zipfile
 from pathlib import Path
-from xml.etree import ElementTree as ET
+from xml.etree.ElementTree import Element, ParseError
+
+import defusedxml.ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -56,18 +60,22 @@ class _Pkg:
             raise HandlerError("package inflates beyond the safety limit")
         self.names = {i.filename for i in infos}
 
-    def xml(self, name: str) -> ET.Element:
+    def xml(self, name: str) -> Element:
         if name not in self.names:
             raise HandlerError(f"missing part {name}")
         info = self.z.getinfo(name)
         if info.file_size > MAX_MEMBER_BYTES:
             raise HandlerError(f"part {name} exceeds the safety limit")
         data = self.z.read(name)
-        if b"<!DOCTYPE" in data[:4096].upper() or b"<!ENTITY" in data.upper():
-            raise HandlerError("DTDs and entities are not allowed in Office XML")
         try:
-            return ET.fromstring(data)
-        except ET.ParseError as exc:
+            # defusedxml structurally rejects DTDs, entity expansion and external
+            # references regardless of encoding or how the DOCTYPE is spelled, rather
+            # than relying on a pre-parse byte-pattern check that encoding tricks
+            # (UTF-16, numeric character references, mixed case) can evade.
+            return ET.fromstring(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+        except DefusedXmlException as exc:
+            raise HandlerError(f"part {name} contains a disallowed DTD, entity or external reference") from exc
+        except ParseError as exc:
             raise HandlerError(f"part {name} is not well-formed XML") from exc
 
     def close(self) -> None:
