@@ -21,8 +21,27 @@ from datetime import datetime, timezone
 from urllib.parse import quote, urlparse
 
 import httpx
+import defusedxml.ElementTree as DET
+from defusedxml.common import DefusedXmlException
+from xml.etree.ElementTree import ParseError
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+# ListObjectsV2 responses come from the configured object-store endpoint, which is trusted
+# infrastructure, not a direct user upload. Still parsed defensively: a compromised or
+# misconfigured endpoint, or a response fetched via a proxy/redirect, should not be able to
+# hand this process an XML bomb or entity-expansion payload. Bounded to a generous size for a
+# single ListObjectsV2 page (max-keys is capped well below this in practice).
+#
+# This limit is enforced by _bounded_get against the response as it actually streams in -- both
+# against any declared Content-Length (rejected up front, before a body byte is read, if it
+# alone exceeds the limit) and against the real decoded byte count as chunks arrive (httpx
+# transparently decompresses gzip/deflate/br in iter_bytes(), so this also catches a compressed
+# body that inflates past the limit on the wire). A server can omit Content-Length, lie about
+# it, or send a compressed body -- buffering the whole response first (as an earlier revision of
+# this module did, via self.http.get(...) followed by a single len(r.content) check) would hold
+# all of that in memory before the check ever ran.
+MAX_LIST_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class ObjectStoreError(RuntimeError):
@@ -105,21 +124,59 @@ class ObjectStore:
     def exists(self, key: str) -> bool:
         return self._req("HEAD", key).status_code == 200
 
+    def _bounded_get(self, url: str, headers: dict[str, str], context: str) -> bytes:
+        """GET url with headers, enforcing MAX_LIST_RESPONSE_BYTES without buffering the whole
+        response in memory first (see the comment on MAX_LIST_RESPONSE_BYTES for why). Closes
+        the connection as soon as either check fails, rather than letting an oversized transfer
+        run to completion. Connection, read and overall timeouts come from the client's own
+        configured timeout (ObjectStore.__init__ defaults to httpx.Client(timeout=120) unless a
+        client is injected); a timeout here is reported the same way as any other transport
+        failure rather than left to propagate as a raw httpx exception."""
+        try:
+            with self.http.stream("GET", url, headers=headers) as r:
+                if r.status_code != 200:
+                    raise ObjectStoreError(f"{context}: HTTP {r.status_code}")
+                declared = r.headers.get("content-length")
+                if declared is not None:
+                    try:
+                        declared_len = int(declared)
+                    except ValueError:
+                        declared_len = None
+                    if declared_len is not None and declared_len > MAX_LIST_RESPONSE_BYTES:
+                        raise ObjectStoreError(f"{context}: declared Content-Length exceeds the safety limit")
+                chunks: list[bytes] = []
+                total = 0
+                # iter_bytes() yields already-decompressed content, so this bounds the
+                # decompressed size even when the server sent a compressed body.
+                for chunk in r.iter_bytes():
+                    total += len(chunk)
+                    if total > MAX_LIST_RESPONSE_BYTES:
+                        raise ObjectStoreError(f"{context}: response exceeds the safety limit")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except httpx.TimeoutException as exc:
+            raise ObjectStoreError(f"{context}: timed out") from exc
+        except httpx.HTTPError as exc:
+            raise ObjectStoreError(f"{context}: transport error ({exc.__class__.__name__})") from exc
+
     def list(self, prefix: str = "", max_keys: int = 1000) -> list[dict]:
         """ListObjectsV2 under prefix: [{key, size, last_modified (datetime)}]."""
-        from xml.etree import ElementTree as ET
         q = "&".join(f"{k}={quote(str(v), safe='-_.~')}" for k, v in
                      sorted({"list-type": 2, "max-keys": max_keys, "prefix": prefix}.items()))
         url = f"{self.endpoint}/{quote(self.bucket)}?{q}"
         headers = sign_v4(method="GET", url=url, headers={}, payload_sha256=EMPTY_SHA256, access_key=self._ak,
                           secret_key=self._sk, region=self.region, now=datetime.now(timezone.utc))
-        r = self.http.get(url, headers=headers)
-        if r.status_code != 200:
-            raise ObjectStoreError(f"LIST {prefix}: HTTP {r.status_code}")
+        body = self._bounded_get(url, headers, f"LIST {prefix}")
         ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-        if b"<!DOCTYPE" in r.content[:200].upper():
-            raise ObjectStoreError("unexpected document type")
-        root = ET.fromstring(r.content)
+        try:
+            # Structurally rejects DTDs, entity expansion and external references, rather than
+            # relying on a pre-parse byte-pattern check for "<!DOCTYPE" that encoding or casing
+            # tricks could evade.
+            root = DET.fromstring(body, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+        except DefusedXmlException as exc:
+            raise ObjectStoreError(f"LIST {prefix}: response contains a disallowed DTD, entity or external reference") from exc
+        except ParseError as exc:
+            raise ObjectStoreError(f"LIST {prefix}: response is not well-formed XML") from exc
         out = []
         for c in root.findall("s3:Contents", ns) or root.findall("Contents"):
             def t(tag):
