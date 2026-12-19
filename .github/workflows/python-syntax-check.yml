@@ -1,0 +1,37 @@
+name: Repository-wide Python syntax check
+# Added after a literal two-character "\n" sequence (instead of a real newline) in
+# platform/saas-ide/backend/app/mcp_remote_dispatch_gate.py reached master undetected: that
+# file has its own narrow, path-filtered CI gate (mcp-remote-dispatch-offline.yml) which does
+# run `python -m py_compile` on it, but a path-filtered, per-file gate only protects the files
+# someone remembered to list. This workflow has NO path filter: it compiles every .py file in
+# the repository on every pull request and every push to master, so a syntax error anywhere
+# fails CI regardless of which file it lands in or whether that file has a dedicated gate.
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+jobs:
+  compile-all:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Compile every .py file in the repository (syntax check only, no execution)
+        run: |
+          set -euo pipefail
+          # -q: quiet on success. A nonzero exit means at least one file failed to compile.
+          # Excludes only VCS/dependency directories that are never part of this repo's own
+          # source (node_modules can contain vendored third-party .py files in some tooling).
+          python -m compileall -q . -x '(^\.git/|/node_modules/)'
