@@ -5,4 +5,9 @@ anthropic>=0.50,<1
 google-genai>=1,<2
 oci>=2.130,<3
 crewai[litellm]>=0.120,<2
-mcp>=1.10,<3
+# Pinned below 2.0: mcp 2.x removes the get_session_id third tuple element from
+# streamable_http_client, breaking app.agent_runtime.execute_mcp_tool and
+# tests/test_gateway_mcp_sdk211.py, both of which unpack a 3-tuple. Tested against 1.30.0
+# (released 2026-09-07). Do not widen past <2 without updating both call sites for the
+# 2.x 2-tuple shape first.
+mcp>=1.10,<2
