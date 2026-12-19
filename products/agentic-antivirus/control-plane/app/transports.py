@@ -9,7 +9,15 @@ Pull (python -m app.admin poll-integrations, or every AAV_POLL_SECONDS in the co
 - SQL: protocol "sql", endpoint postgresql://user@host:5432/db, credential = password. config.query is one SELECT
   returning the canonical columns (external_id, category, severity, observed_at, and optionally asset,
   device_hostname, device_ip, user_ref, confirmed, data) with a %(cursor)s parameter; config.cursor_column (default
-  external_id) advances the cursor. Runs in a READ ONLY transaction with a statement timeout.
+  external_id) advances the cursor. config.query is validated structurally (app.sql_security, BANDIT-16) against
+  the real PostgreSQL grammar before it is ever executed: it must be exactly one SELECT, with no nested
+  data-modifying statement (e.g. a writable CTE), no row locking, no call to a function that can read a local file
+  or reach another server, and no reference to a system catalog schema (optionally further restricted by
+  config.allowed_schemas). Runs in a READ ONLY transaction, with connection, statement and lock timeouts, against
+  a role that is itself verified to carry none of Postgres's superuser-adjacent attributes
+  (app.sql_security.assert_safe_role) -- the database credential configured for this integration is still expected
+  to be a dedicated, least-privilege, read-only role (see the operator runbook); this check exists to fail loudly
+  if it is not, rather than to be the only thing standing between config.query and a privileged connection.
 - MQTT (IoT), AMQP and SFTP: see poll_mqtt, poll_amqp, poll_sftp below.
 - IMAP: protocol "imap" on an email integration, endpoint imaps://host:993, config.username, config.mailbox
   (default INBOX), credential = password. Each unseen message becomes a phishing_report (malicious_url when a URL
@@ -33,7 +41,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app import db, netpolicy
+from app import db, netpolicy, sql_security
 from app.routers import integrations as integ_mod
 
 log = logging.getLogger("aav.transports")
@@ -99,8 +107,9 @@ def poll_sql(integ: dict, secret: str, *, check_egress: bool = True) -> tuple[li
     from psycopg.rows import dict_row
     cfg = integ["config"]
     query = (cfg.get("query") or "").strip()
-    if not re.match(r"(?is)^select\s", query) or ";" in query.rstrip(";"):
-        raise ValueError("config.query must be a single SELECT statement")
+    allowed_schemas = cfg.get("allowed_schemas")
+    sql_security.validate_read_only_query(
+        query, allowed_schemas=frozenset(allowed_schemas) if allowed_schemas is not None else None)
     if check_egress:
         netpolicy.check_endpoint(integ["endpoint"], allow_private=bool(cfg.get("private_network_approved")))
     info = psycopg.conninfo.conninfo_to_dict(integ["endpoint"])
@@ -110,9 +119,19 @@ def poll_sql(integ: dict, secret: str, *, check_egress: bool = True) -> tuple[li
     with psycopg.connect(**info, connect_timeout=10, row_factory=dict_row) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
+            sql_security.assert_safe_role(cur)
             cur.execute("SET LOCAL statement_timeout = '15s'")
-            cur.execute(f"SELECT * FROM ({query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}",
-                        {"cursor": cfg.get("poll_cursor", cfg.get("initial_cursor", ""))})
+            cur.execute("SET LOCAL lock_timeout = '5s'")
+            # `query` is itself operator-authored SQL text (it's the thing being wrapped, not a
+            # value), so it cannot be passed as a bound parameter the way `cursor` is below -- this
+            # is the one place it is interpolated into the statement text. That's exactly what
+            # sql_security.validate_read_only_query() above exists to make safe: by this point
+            # `query` has already been confirmed, against the real PostgreSQL grammar, to be a
+            # single read-only SELECT with no nested write, no locking, no disallowed function and
+            # no disallowed schema, and MAX_POLL_ROWS is this module's own constant, not input.
+            cur.execute(
+                f"SELECT * FROM ({query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}",  # nosec B608 -- query validated above
+                {"cursor": cfg.get("poll_cursor", cfg.get("initial_cursor", ""))})
             rows = cur.fetchall()
     last = rows[-1][cursor_col] if rows and cursor_col in rows[-1] else cfg.get("poll_cursor")
     return rows, (str(last) if last is not None else None)
