@@ -97,32 +97,62 @@ UNSAFE_FUNCTIONS = frozenset({
 ALWAYS_BLOCKED_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
 
 
-def _stub_named_params(query: str) -> str:
-    """Replace genuine psycopg %(name)s pyformat placeholders with a harmless string literal so the
-    real PostgreSQL parser can read the rest of the statement -- psycopg's pyformat placeholders are
-    not valid PostgreSQL syntax, so parsing the query verbatim would fail with a ParseError before
-    any structural check ran.
+# Behaviorally equivalent to psycopg._queries._re_placeholder (verified against psycopg 3.3.9, the
+# version pinned in requirements.txt -- see test_sql_security.py's
+# test_psycopg_placeholder_regex_matches_the_pinned_psycopg_version, which asserts the two patterns
+# produce identical finditer() matches over a representative set of fixtures, so a future psycopg
+# upgrade that changes placeholder-matching behavior is caught immediately rather than silently
+# drifting out of sync. The two patterns are not byte-identical text -- only behaviorally
+# equivalent -- since psycopg's own source uses different whitespace/comments than this mirror).
+#
+# This is the actual, empirically-verified truth about how psycopg recognizes a placeholder: a
+# single regex scan over the *raw* query text/bytes, with no knowledge whatsoever of SQL string
+# literals, comments, dollar-quoted strings, or quoted identifiers. A prior version of this module's
+# docstring claimed psycopg's substitution was "context-aware" and "does not touch text inside a
+# literal, identifier, or comment" -- that claim was never verified against psycopg's actual source
+# and is false. Verified directly against the pinned psycopg: a "%(cursor)s"-shaped sequence placed
+# inside a string literal (e.g. "WHERE msg = 'literal %(cursor)s text'") IS matched and textually
+# substituted by psycopg before the query reaches PostgreSQL, corrupting the literal's content (the
+# substituted text lands *inside* the quotes, where PostgreSQL's own parser does not recognize it as
+# a parameter reference at all, so psycopg either raises "could not determine data type of parameter"
+# when that was the query's only placeholder, or -- when a genuine placeholder exists elsewhere --
+# silently replaces the in-literal text with the raw "$N" PostgreSQL parameter marker instead of any
+# bound value). Separately, ANY unescaped, undoubled '%' anywhere in the query text -- a LIKE wildcard
+# ('A%'), a modulo operator (id % 2), a to_char/format() conversion -- is treated by this same regex
+# as the start of a placeholder attempt and raises a psycopg ProgrammingError at execute() time,
+# regardless of where in the query it appears or whether pglast's real-grammar parse considers it
+# perfectly ordinary SQL.
+#
+# Because of this, the only way to guarantee "the query this module validates is the query psycopg
+# will actually execute" is to use psycopg's own raw-text notion of a placeholder as the source of
+# truth, not pglast's token-level one: every match of this regex must be either "%%" (a literal '%',
+# which psycopg collapses) or exactly "%(cursor)s" in a position pglast's lexer also recognizes as a
+# genuine, standalone placeholder token (never inside a literal/comment/identifier/dollar-quote) --
+# anything else is rejected outright by _stub_named_params below, rather than silently accepted and
+# left to fail (or misbehave) only once the integration actually polls.
+_PSYCOPG_PLACEHOLDER_RE = re.compile(r"""(?x)
+    %
+    (?:
+        (?: \( ([^)]+) \) . )
+        |
+        (?: . )
+    )
+""")
 
-    This only ever affects the copy of the text handed to the validator: the actual query text
-    executed against the database (with the real %(name)s placeholders) is unchanged, and the
-    parameter is still bound the normal parameterized way by psycopg, never interpolated into SQL
-    text -- so this substitution cannot itself change what SQL the database runs.
 
-    Unlike a plain regex substitution, this uses PostgreSQL's own lexer (pglast.scan, which wraps
-    the same scanner libpg_query/PostgreSQL itself uses) to find only placeholder occurrences that
-    are genuine, separate tokens in the query -- never text that merely looks like "%(name)s" inside
-    a string literal, a quoted identifier, a dollar-quoted string, or a comment, each of which the
-    lexer already returns as a single opaque token rather than the five separate tokens ('%', '(',
-    the name, ')', 's') a real placeholder tokenizes into. That distinction matters because the
-    query actually run by psycopg undergoes psycopg's own context-aware placeholder substitution
-    (which likewise does not touch text inside a literal, identifier, or comment); using the same
-    token-level boundary here, instead of a blind regex, keeps what the validator sees structurally
-    aligned with what the database will actually receive, including when a query happens to contain
-    "%(name)s"-shaped text as ordinary data rather than as a parameter.
+def _genuine_placeholder_spans(query: str) -> list[tuple[int, int, int]]:
+    """Return (percent_index, open_paren_index, end_index_exclusive) for every %(cursor)s that
+    pglast's own lexer (not a blind regex) recognizes as five separate, contiguous, genuine tokens:
+    '%', '(', a name, ')', and a trailing 's' -- i.e. a real placeholder, never text that merely
+    *looks* like one inside a string literal, quoted identifier, dollar-quoted string, or comment,
+    each of which the lexer returns as a single opaque token rather than five separate ones.
+
+    This is the real-grammar half of the cross-check _stub_named_params performs against psycopg's
+    own raw-text placeholder regex (_PSYCOPG_PLACEHOLDER_RE) -- see that function and the module-level
+    comment above _PSYCOPG_PLACEHOLDER_RE for why both halves are necessary.
     """
     tokens = pglast.scan(query)
-    out: list[str] = []
-    last = 0
+    spans: list[tuple[int, int, int]] = []
     i = 0
     n = len(tokens)
     while i < n:
@@ -149,12 +179,86 @@ def _stub_named_params(query: str) -> str:
                 and name_tok.name not in ("ASCII_40", "ASCII_41")
             )
             if contiguous and shape_ok:
-                out.append(query[last:tok.end])  # everything up to (not including) the '%'
-                out.append("'x'")
-                last = trailing_s.end + 1
+                spans.append((tok.end, open_paren.start, trailing_s.end + 1))
                 i += 5
                 continue
         i += 1
+    return spans
+
+
+def _stub_named_params(query: str) -> str:
+    """Replace genuine psycopg %(cursor)s pyformat placeholders with a harmless string literal so
+    the real PostgreSQL parser can read the rest of the statement -- psycopg's pyformat placeholders
+    are not valid PostgreSQL syntax, so parsing the query verbatim would fail with a ParseError
+    before any structural check ran.
+
+    This only ever affects the copy of the text handed to the validator: the actual query text
+    executed against the database (with the real %(cursor)s placeholder) is unchanged, and the
+    parameter is still bound the normal parameterized way by psycopg, never interpolated into SQL
+    text -- so this substitution cannot itself change what SQL the database runs, *provided* the
+    query passes the cross-check below first.
+
+    Before doing any substitution, this scans the raw query text with _PSYCOPG_PLACEHOLDER_RE --
+    psycopg's own notion of a placeholder, not pglast's -- and rejects the query outright unless
+    every match is either "%%" (a literal percent sign, which psycopg collapses and this module
+    therefore ignores) or exactly "%(cursor)s" in a position _genuine_placeholder_spans() also
+    recognizes as a real, standalone token. This is required because poll_sql (app/transports.py)
+    only ever supplies {"cursor": ...} as bound parameters, so "cursor" is the only name that can
+    ever actually resolve; because psycopg mixes up positional (%s/%t/%b) and named placeholders by
+    raising rather than allowing it; because any OTHER unescaped '%' (a LIKE wildcard, a modulo
+    operator, a format() conversion) causes psycopg to raise a ProgrammingError at execute() time
+    even though pglast's real-grammar parse considers it perfectly ordinary SQL; and because a
+    "%(cursor)s"-shaped sequence sitting inside a string literal, comment, quoted identifier, or
+    dollar-quoted string is still matched and textually substituted by psycopg's raw-text regex at
+    execution time even though it is not a real placeholder at the SQL-structural level -- see the
+    comment above _PSYCOPG_PLACEHOLDER_RE for exactly what that does to the query. Failing the query
+    closed here, with a specific and actionable message, is far preferable to accepting a query that
+    the validator considers fine but that then fails (or silently misbehaves) only once the
+    integration actually polls.
+    """
+    genuine = _genuine_placeholder_spans(query)
+    genuine_by_percent_index = {percent_idx: (open_idx, end_idx) for percent_idx, open_idx, end_idx in genuine}
+    for m in _PSYCOPG_PLACEHOLDER_RE.finditer(query):
+        text = m.group(0)
+        if text == "%%":
+            continue
+        name = m.group(1)
+        percent_idx = m.start()
+        if name is None:
+            fmt = text[1:2]
+            if fmt in ("s", "b", "t"):
+                raise SqlSecurityError(
+                    f"config.query contains a bare positional placeholder '{text}' -- only the "
+                    "named %(cursor)s placeholder is supported (poll_sql never supplies positional "
+                    "parameters, and psycopg refuses to mix positional and named placeholders in one "
+                    "query)")
+            raise SqlSecurityError(
+                f"config.query contains an unescaped '%' ('{text}') -- psycopg treats every '%' as "
+                "the start of a placeholder unless it is doubled; escape a literal percent sign "
+                "(for example in a LIKE pattern or a modulo expression) as '%%', or use exactly "
+                "%(cursor)s if a parameter was intended")
+        elif name != "cursor" or text[-1] != "s":
+            raise SqlSecurityError(
+                f"config.query references an unsupported placeholder '{text}' -- poll_sql only ever "
+                "supplies a 'cursor' parameter, so %(cursor)s is the only placeholder this query can "
+                "use")
+        else:
+            genuine_span = genuine_by_percent_index.get(percent_idx)
+            if genuine_span is None:
+                raise SqlSecurityError(
+                    "config.query contains '%(cursor)s'-shaped text that is not a genuine parameter "
+                    "reference (for example inside a string literal, comment, quoted identifier, or "
+                    "dollar-quoted string) -- psycopg still textually substitutes it at execute() "
+                    "time regardless, which corrupts the query actually sent to PostgreSQL; rewrite "
+                    "the query so %(cursor)s only ever appears as a real parameter, and escape any "
+                    "other literal '%' as '%%'")
+
+    out: list[str] = []
+    last = 0
+    for percent_idx, open_idx, end_idx in genuine:
+        out.append(query[last:percent_idx])
+        out.append("'x'")
+        last = end_idx
     out.append(query[last:])
     return "".join(out)
 
