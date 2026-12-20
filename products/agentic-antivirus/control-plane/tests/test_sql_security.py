@@ -158,13 +158,16 @@ def test_allowlist_still_rejects_system_catalogs_even_if_named_explicitly():
 # ----------------------------------------------------------------------------- placeholder stubbing
 def test_named_parameter_placeholder_does_not_change_what_is_executed():
     """_stub_named_params only swaps the copy of the text handed to the parser; confirm the
-    substitution itself is narrowly scoped (only the %(name)s token) and does not, for instance,
-    also eat surrounding SQL or get confused by more than one placeholder."""
+    substitution itself is narrowly scoped (only the %(cursor)s token) and does not, for instance,
+    also eat surrounding SQL or get confused by more than one occurrence of it. Only %(cursor)s is
+    used here (not a second, differently-named placeholder) because poll_sql (app/transports.py)
+    only ever supplies {"cursor": ...} as bound parameters -- see
+    test_rejects_an_unsupported_named_placeholder below for why any other name is rejected."""
     stubbed = sql_security._stub_named_params(
-        "SELECT * FROM alerts WHERE external_id > %(cursor)s AND tenant = %(tenant)s")
-    assert stubbed == "SELECT * FROM alerts WHERE external_id > 'x' AND tenant = 'x'"
+        "SELECT * FROM alerts WHERE external_id > %(cursor)s AND external_id < %(cursor)s")
+    assert stubbed == "SELECT * FROM alerts WHERE external_id > 'x' AND external_id < 'x'"
     sql_security.validate_read_only_query(
-        "SELECT * FROM alerts WHERE external_id > %(cursor)s AND tenant = %(tenant)s")
+        "SELECT * FROM alerts WHERE external_id > %(cursor)s AND external_id < %(cursor)s")
 
 
 def test_placeholder_value_cannot_smuggle_sql_past_the_validator():
@@ -176,25 +179,6 @@ def test_placeholder_value_cannot_smuggle_sql_past_the_validator():
     sql_security.validate_read_only_query(query)  # the query is validated once, independent of the bound value
 
 
-# _stub_named_params uses PostgreSQL's own lexer (pglast.scan) rather than a blind regex, precisely
-# so that text which merely *looks like* "%(name)s" inside a string literal, a quoted identifier, a
-# dollar-quoted string, or a comment is left untouched -- the lexer returns each of those as one
-# opaque token, never as the five separate tokens a genuine placeholder tokenizes into. Confirm both
-# that the stub leaves that text alone, and that the containing query still validates correctly (it
-# is ordinary data/comment content, not a second placeholder, and not something that should ever
-# change whether the query is accepted or rejected).
-@pytest.mark.parametrize("query", [
-    "SELECT * FROM alerts WHERE msg = 'literal %(cursor)s text'",
-    "SELECT * FROM alerts -- a comment mentioning %(cursor)s\nWHERE external_id > %(cursor)s",
-    "SELECT * FROM alerts WHERE msg = $$a dollar-quoted %(cursor)s string$$",
-    'SELECT 1 AS "column_%(cursor)s_name" FROM alerts',
-])
-def test_stub_named_params_ignores_lookalike_text_in_literals_identifiers_and_comments(query):
-    stubbed = sql_security._stub_named_params(query)
-    assert "%(cursor)s" in stubbed  # untouched: not a genuine placeholder token
-    sql_security.validate_read_only_query(query)  # must still validate as an ordinary SELECT
-
-
 def test_stub_named_params_handles_placeholder_with_no_preceding_whitespace():
     # PostgreSQL's lexer merges adjacent operator characters into one token (e.g. "a=%(x)s" lexes
     # the "=%" as a single multi-character operator), so a correct stub implementation must look at
@@ -202,6 +186,118 @@ def test_stub_named_params_handles_placeholder_with_no_preceding_whitespace():
     stubbed = sql_security._stub_named_params("SELECT * FROM alerts WHERE external_id=%(cursor)s")
     assert stubbed == "SELECT * FROM alerts WHERE external_id='x'"
     sql_security.validate_read_only_query("SELECT * FROM alerts WHERE external_id=%(cursor)s")
+
+
+# ----------------------------------------------------------------------- psycopg placeholder semantics
+#
+# The tests above (and this module's _stub_named_params) used to rely on a claim that psycopg's own
+# placeholder substitution is "context-aware" -- that it, like pglast's real-grammar lexer, leaves
+# text inside a string literal, comment, quoted identifier, or dollar-quoted string alone. That claim
+# was never verified against psycopg's actual implementation and is false: psycopg._queries.py
+# recognizes a placeholder with a single regex scanned over the *raw* query text, with no knowledge
+# of SQL syntax at all. Verified directly against the pinned psycopg (3.3.9) for every case below:
+# text that merely *looks like* "%(cursor)s" inside a string literal, comment, quoted identifier, or
+# dollar-quoted string is still matched and textually substituted by psycopg before PostgreSQL ever
+# sees the query -- which, because the substitution happens *inside* what remains a quoted or
+# commented region, is not itself a SQL-injection vector (PostgreSQL's own parser never treats that
+# substituted text as a parameter reference there), but it does mean the query psycopg actually sends
+# is not the query this module would otherwise have validated: either a runtime
+# "could not determine data type of parameter" error (if that was the query's only placeholder) or
+# silent corruption of the literal/comment/identifier text (if a genuine placeholder exists
+# elsewhere). Separately, ANY unescaped, undoubled '%' -- a LIKE wildcard ('A%'), a modulo operator
+# (id % 2), a to_char()/format() conversion -- causes psycopg to raise a ProgrammingError at
+# execute() time even though pglast's real-grammar parse accepts it as perfectly ordinary SQL.
+#
+# _stub_named_params now cross-checks the query against psycopg's own raw-text placeholder regex
+# (mirrored here as _PSYCOPG_PLACEHOLDER_RE) before accepting it, so a query this module validates is
+# guaranteed to be a query psycopg can actually execute as intended -- rejecting, rather than quietly
+# accepting and leaving to fail or misbehave later, anything that diverges.
+@pytest.mark.parametrize("text", [
+    "no percent here at all",
+    "a literal percent %% doubled",
+    "a genuine %(cursor)s placeholder",
+    "a genuine positional %s placeholder",
+    "a genuine %t placeholder",
+    "a genuine %b placeholder",
+    "an unsupported name %(tenant)s",
+    "a malformed %(unterminated placeholder",
+    "a trailing percent at the very end %",
+    "a dangling open-paren form %(",
+    "an invalid format char %(cursor)x",
+    "multiple %(cursor)s placeholders %(cursor)s in one string",
+    "percent then space % then more text",
+])
+def test_psycopg_placeholder_regex_matches_the_pinned_psycopg_version(text):
+    """This module's cross-check (_PSYCOPG_PLACEHOLDER_RE) only protects anything if it keeps
+    matching exactly what the pinned psycopg itself matches. Comparing the compiled patterns'
+    *behavior* against a battery of representative inputs (rather than their source text, which can
+    legitimately differ in whitespace/comments while matching identically) is what actually proves
+    that; a future psycopg upgrade that changes its placeholder recognition will make this fail
+    loudly, instead of this module's validator and psycopg's real behavior silently drifting apart
+    again the way the original (false) "context-aware" claim did."""
+    from psycopg._queries import _re_placeholder
+    ours = [(m.start(), m.end(), m.group(0), m.group(1)) for m in sql_security._PSYCOPG_PLACEHOLDER_RE.finditer(text)]
+    theirs_raw = list(_re_placeholder.finditer(text.encode()))
+    theirs = [(m.start(), m.end(), m.group(0).decode(), m.group(1).decode() if m.group(1) else None)
+              for m in theirs_raw]
+    assert ours == theirs, (ours, theirs)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM alerts WHERE msg = 'literal %(cursor)s text'",
+    "SELECT * FROM alerts -- a comment mentioning %(cursor)s\nWHERE external_id > %(cursor)s",
+    "SELECT * FROM alerts WHERE msg = $$a dollar-quoted %(cursor)s string$$",
+    'SELECT 1 AS "column_%(cursor)s_name" FROM alerts',
+])
+def test_rejects_cursor_lookalike_inside_literal_identifier_or_comment(query):
+    with pytest.raises(sql_security.SqlSecurityError, match="not a genuine parameter reference"):
+        sql_security.validate_read_only_query(query)
+
+
+def test_rejects_an_unsupported_named_placeholder():
+    # poll_sql (app/transports.py) only ever supplies {"cursor": ...}; a query naming any other
+    # parameter would fail at execute() time with "query parameter missing: tenant" the moment
+    # PostgreSQL actually ran it -- reject it at validation instead, with an actionable message.
+    with pytest.raises(sql_security.SqlSecurityError, match="unsupported placeholder"):
+        sql_security.validate_read_only_query(
+            "SELECT * FROM alerts WHERE external_id > %(cursor)s AND tenant = %(tenant)s")
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM alerts WHERE external_id > %s",
+    "SELECT * FROM alerts WHERE external_id > %t",
+    "SELECT * FROM alerts WHERE external_id > %b",
+])
+def test_rejects_bare_positional_placeholders(query):
+    # poll_sql only ever binds a named {"cursor": ...} dict; a positional %s/%t/%b would also make
+    # psycopg itself raise ("positional and named placeholders cannot be mixed") the moment a real
+    # %(cursor)s appears anywhere else in the same query.
+    with pytest.raises(sql_security.SqlSecurityError, match="positional placeholder"):
+        sql_security.validate_read_only_query(query)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM alerts WHERE msg LIKE 'A%'",           # LIKE wildcard
+    "SELECT * FROM alerts WHERE external_id::int % 2 = 0",         # modulo operator
+])
+def test_rejects_an_unescaped_literal_percent_sign(query):
+    # Confirmed empirically against the pinned psycopg: either of these queries is perfectly
+    # ordinary, safe SQL by PostgreSQL's own grammar, but psycopg's placeholder regex treats the
+    # lone '%' as the start of a placeholder attempt and raises a ProgrammingError at execute() time
+    # ("incomplete placeholder" / "only '%s', '%b', '%t' are allowed as placeholders"). Rejecting it
+    # here, with a message telling the operator to double it as '%%', is far more useful than letting
+    # a perfectly reasonable LIKE pattern or modulo expression fail confusingly mid-poll.
+    with pytest.raises(sql_security.SqlSecurityError, match="unescaped '%'"):
+        sql_security.validate_read_only_query(query)
+
+
+def test_accepts_a_doubled_percent_sign_as_an_escaped_literal():
+    # '%%' is how an operator spells a literal '%' for psycopg -- confirmed it collapses to a plain
+    # '%' and executes correctly against a real connection in test_transports.py; here it must at
+    # least validate as ordinary SQL, with the genuine %(cursor)s alongside it still recognized.
+    query = "SELECT * FROM alerts WHERE msg LIKE 'A%%' AND external_id > %(cursor)s"
+    sql_security.validate_read_only_query(query)
+    assert sql_security._stub_named_params(query) == "SELECT * FROM alerts WHERE msg LIKE 'A%%' AND external_id > 'x'"
 
 
 # ----------------------------------------------------------------------------- assert_safe_role
