@@ -117,6 +117,42 @@ def test_sql_pull_with_cursor(new_account, source_db):
     assert integrations is not None
 
 
+def test_sql_pull_handles_like_wildcards_and_rejects_unescaped_percent_signs(new_account, source_db):
+    """End-to-end confirmation of the psycopg placeholder-semantics fix in app.sql_security: a LIKE
+    wildcard is only usable through poll_sql at all if the operator doubles the percent sign
+    ('A%%'), because psycopg's own placeholder regex (not just this module's validator) treats a
+    lone '%' as the start of a placeholder attempt and raises at execute() time otherwise -- verified
+    here against the real pinned psycopg and a real PostgreSQL connection, not a mock."""
+    admin = new_account("sqlpull-percent")
+    endpoint = (f"postgresql://{source_db.get('user', 'postgres')}@/{source_db['dbname']}"
+                f"?host={source_db.get('host', '/tmp/pg')}&port={source_db.get('port', 5432)}")
+
+    # Doubled '%%' -- the correctly-escaped form -- must poll normally.
+    good_query = ("SELECT lpad(id::text, 8, '0') AS external_id, kind AS category, sev AS severity, "
+                  "at AS observed_at, src AS device_ip FROM fw_events "
+                  "WHERE kind LIKE 'port%%' AND lpad(id::text, 8, '0') > %(cursor)s ORDER BY id")
+    good = _integration(admin, "firewall", "sql", name="good-like", endpoint=endpoint, config={"query": good_query})
+    if source_db.get("password"):
+        assert admin.put(f"/v1/integrations/{good['id']}/secret",
+                         json={"value": source_db["password"]}).status_code == 204
+    r = transports.poll_integration(uuid.UUID(good["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
+    assert r["ok"] is True and r["received"] == 1 and r["ingested"] == 1, r  # only the "port_scan" row matches
+
+    # An undoubled, lone '%' -- an easy mistake for an operator to make -- must be rejected by
+    # validate_read_only_query *before* the poll ever reaches psycopg/PostgreSQL, with a clear,
+    # actionable reason, rather than reaching psycopg and failing there with a confusing
+    # ProgrammingError ("incomplete placeholder...").
+    bad_query = ("SELECT lpad(id::text, 8, '0') AS external_id, kind AS category, sev AS severity, "
+                "at AS observed_at, src AS device_ip FROM fw_events "
+                "WHERE kind LIKE 'port%' AND lpad(id::text, 8, '0') > %(cursor)s ORDER BY id")
+    bad = _integration(admin, "firewall", "sql", name="bad-like", endpoint=endpoint, config={"query": bad_query})
+    if source_db.get("password"):
+        assert admin.put(f"/v1/integrations/{bad['id']}/secret",
+                         json={"value": source_db["password"]}).status_code == 204
+    res = transports.poll_integration(uuid.UUID(bad["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
+    assert res["ok"] is False and "unescaped '%'" in res["reason"], res
+
+
 @pytest.fixture
 def multi_schema_source_db():
     """A scratch database with the *same* table name ("events") in two schemas, and a role
