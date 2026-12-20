@@ -9,12 +9,22 @@ disposable PostgreSQL instance.
 """
 from __future__ import annotations
 
+import uuid
+
 import psycopg
 import pytest
 from psycopg.rows import dict_row
 
 from app import sql_security
 from conftest import ADMIN_DSN
+
+# Every role these tests create and then connect as needs its own real password, set at CREATE ROLE
+# time and supplied again on the connection -- never ADMIN_DSN's own password. A server that enforces
+# password authentication (CI's postgres:16 service sets POSTGRES_PASSWORD) rejects a role that was
+# never given a password of its own regardless of what is supplied, and rejects any password that
+# isn't that exact role's (ADMIN_DSN's password only ever authenticates the admin role, "postgres").
+# Under local trust auth a supplied password is simply never checked, so this is harmless there --
+# the earlier version of these tests only worked locally because trust auth masked the gap.
 
 
 # ----------------------------------------------------------------------------- accepted queries
@@ -208,13 +218,15 @@ def test_assert_safe_role_rejects_a_superuser_connection(pg_conn):
 
 
 def test_assert_safe_role_accepts_a_restricted_role(pg_conn):
+    password = uuid.uuid4().hex
     with pg_conn.cursor() as cur:
         cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_ro")
         cur.execute("CREATE ROLE aav_sql_security_test_ro LOGIN "
-                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+                    f"NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
     try:
         info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
         info["user"] = "aav_sql_security_test_ro"
+        info["password"] = password
         with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as restricted:
             with restricted.cursor() as cur:
                 sql_security.assert_safe_role(cur)   # must not raise
@@ -233,12 +245,14 @@ def test_assert_safe_role_rejects_each_unsafe_attribute_individually(pg_conn):
             "rolreplication": "REPLICATION",
             "rolbypassrls": "BYPASSRLS",
         }[attr]
+        password = uuid.uuid4().hex
         with pg_conn.cursor() as cur:
             cur.execute(f"DROP ROLE IF EXISTS {role}")
-            cur.execute(f"CREATE ROLE {role} LOGIN {flag_sql}")
+            cur.execute(f"CREATE ROLE {role} LOGIN {flag_sql} PASSWORD '{password}'")
         try:
             info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
             info["user"] = role
+            info["password"] = password
             with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
                 with conn.cursor() as cur:
                     with pytest.raises(sql_security.SqlSecurityError, match=attr):
@@ -254,15 +268,18 @@ def test_assert_safe_role_rejects_noinherit_membership_in_a_superuser_role(pg_co
     is one SET ROLE away from undoing every check in this module. The original version of
     assert_safe_role only looked at the connecting role's own five boolean attributes and missed
     exactly this case."""
+    password = uuid.uuid4().hex
     with pg_conn.cursor() as cur:
         cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_member")
         cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_super_target")
         cur.execute("CREATE ROLE aav_sql_security_test_super_target SUPERUSER")
-        cur.execute("CREATE ROLE aav_sql_security_test_member LOGIN NOSUPERUSER NOINHERIT")
+        cur.execute("CREATE ROLE aav_sql_security_test_member LOGIN NOSUPERUSER NOINHERIT "
+                    f"PASSWORD '{password}'")
         cur.execute("GRANT aav_sql_security_test_super_target TO aav_sql_security_test_member")
     try:
         info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
         info["user"] = "aav_sql_security_test_member"
+        info["password"] = password
         with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
             with conn.cursor() as cur:
                 with pytest.raises(sql_security.SqlSecurityError, match="superuser-equivalent"):
@@ -280,14 +297,16 @@ def test_assert_safe_role_rejects_membership_in_predefined_privileged_roles(pg_c
     adjacent attributes -- a role with none of those five set can still read arbitrary files or
     run an arbitrary server-side program if it belongs to one of these."""
     role = "aav_sql_security_test_predef"
+    password = uuid.uuid4().hex
     with pg_conn.cursor() as cur:
         cur.execute(f"DROP ROLE IF EXISTS {role}")
         cur.execute(f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                    "NOREPLICATION NOBYPASSRLS")
+                    f"NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
         cur.execute(f"GRANT {predefined_role} TO {role}")
     try:
         info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
         info["user"] = role
+        info["password"] = password
         with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
             with conn.cursor() as cur:
                 with pytest.raises(sql_security.SqlSecurityError, match="predefined privileged role"):
@@ -302,13 +321,15 @@ def test_assert_safe_role_accepts_a_role_with_only_ordinary_table_grants(pg_conn
     ordinary SELECT grant on a table, must still be accepted -- this function is not supposed to
     reject every non-superuser role, only ones that are superuser-equivalent directly, by
     membership, or by predefined-role membership."""
+    password = uuid.uuid4().hex
     with pg_conn.cursor() as cur:
         cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_ordinary")
         cur.execute("CREATE ROLE aav_sql_security_test_ordinary LOGIN "
-                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+                    f"NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
     try:
         info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
         info["user"] = "aav_sql_security_test_ordinary"
+        info["password"] = password
         with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
             with conn.cursor() as cur:
                 sql_security.assert_safe_role(cur)  # must not raise
@@ -331,6 +352,11 @@ def two_tenant_db(pg_conn):
     broadly-provisioned service account) and aav_sql_security_test_narrow (granted on tenant_a
     only, for a genuine permission-denied check against tenant_b)."""
     name = "aav_sql_security_two_tenant"
+    # Both scratch roles below exist only for this fixture and are torn down at the end of it, so
+    # sharing one random password between them is fine -- what matters is that it is a *real*
+    # password each role actually has (not ADMIN_DSN's own), since a password-authenticated server
+    # (CI) rejects a role with none set regardless of what is supplied on the connection.
+    password = uuid.uuid4().hex
     with pg_conn.cursor() as cur:
         cur.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
         cur.execute(f"CREATE DATABASE {name}")
@@ -347,9 +373,9 @@ def two_tenant_db(pg_conn):
             cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_broad")
             cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_narrow")
             cur.execute("CREATE ROLE aav_sql_security_test_broad LOGIN "
-                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+                        f"NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
             cur.execute("CREATE ROLE aav_sql_security_test_narrow LOGIN "
-                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+                        f"NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
             cur.execute(f"GRANT CONNECT ON DATABASE {name} TO aav_sql_security_test_broad, "
                         "aav_sql_security_test_narrow")
             cur.execute("GRANT USAGE ON SCHEMA tenant_a, tenant_b TO aav_sql_security_test_broad")
@@ -358,6 +384,8 @@ def two_tenant_db(pg_conn):
             cur.execute("ALTER ROLE aav_sql_security_test_broad SET search_path TO tenant_b, tenant_a")
             cur.execute("GRANT USAGE ON SCHEMA tenant_a TO aav_sql_security_test_narrow")
             cur.execute("GRANT SELECT ON tenant_a.events TO aav_sql_security_test_narrow")
+    info["password"] = password  # override ADMIN_DSN's own password: the tests below connect as
+    # one of the two roles above, each of which has *this* password, not the admin's.
     yield info
     with pg_conn.cursor() as cur:
         # Drop the database first: it still holds GRANT CONNECT privilege entries referencing these
