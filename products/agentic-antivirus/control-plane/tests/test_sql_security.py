@@ -133,6 +133,42 @@ def test_allows_ordinary_functions_in_the_same_shape_of_query():
         "SELECT lower(category), coalesce(severity, 'unknown'), now() FROM alerts")
 
 
+# UNSAFE_FUNCTIONS previously listed "lo_read" and "lo_write", which are not real PostgreSQL
+# function names (confirmed directly against a real PostgreSQL 16 instance's pg_proc catalog: no
+# function named lo_read or lo_write exists), so they never matched anything. The real server-side
+# large-object read/write primitives are loread and lowrite -- no underscore -- plus the newer
+# lo_get/lo_put/lo_from_bytea whole-object functions, none of which were blocked at all.
+@pytest.mark.parametrize("query", [
+    "SELECT loread(0, 1000000)",
+    "SELECT lowrite(0, 'data'::bytea)",
+    "SELECT lo_get(12345)",
+    "SELECT lo_get(12345, 0, 1000000)",
+    "SELECT lo_put(12345, 0, 'data'::bytea)",
+    "SELECT lo_from_bytea(0, 'data'::bytea)",
+    "SELECT lo_truncate(0, 0)",
+    "SELECT pg_file_write('/tmp/x', 'data', false)",
+    "SELECT pg_file_rename('/tmp/x', '/tmp/y')",
+    "SELECT pg_file_unlink('/tmp/x')",
+])
+def test_rejects_large_object_and_adminpack_functions_previously_missed(query):
+    with pytest.raises(sql_security.SqlSecurityError, match="disallowed function"):
+        sql_security.validate_read_only_query(query)
+
+
+def test_loread_and_lowrite_are_real_functions_lo_read_and_lo_write_are_not(pg_conn):
+    """Direct evidence for the gap closed above, not just an assertion about this module's own
+    blocklist: confirms against a real, live PostgreSQL 16 instance (not memory or documentation)
+    exactly which of these six names are real, callable functions."""
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "SELECT proname FROM pg_proc WHERE proname = ANY(%(names)s)",
+            {"names": ["lo_read", "lo_write", "loread", "lowrite", "lo_get", "lo_put"]})
+        real_names = {row["proname"] for row in cur.fetchall()}
+    assert real_names == {"loread", "lowrite", "lo_get", "lo_put"}, (
+        "if this assertion starts failing, PostgreSQL's own large-object function names have "
+        "changed and UNSAFE_FUNCTIONS above should be revisited")
+
+
 # ----------------------------------------------------------------------------- rejected: schemas
 @pytest.mark.parametrize("query", [
     "SELECT * FROM pg_catalog.pg_shadow",
@@ -732,10 +768,37 @@ def test_normalize_allowed_schemas_rejects_non_iterable_types(bad):
     ["tenant 42"],               # whitespace
     ["tenant_42; DROP SCHEMA tenant_43"],
     ["a" * 64],                  # 64 bytes: one over the 63-byte PostgreSQL identifier limit
+    ["tenant_42\n"],             # trailing newline: see test_identifier_regex_uses_fullmatch_not_match
+    ["tenant_42\ndrop schema tenant_43"],  # embedded newline followed by other text
 ])
 def test_normalize_allowed_schemas_rejects_malformed_entries(entries):
     with pytest.raises(sql_security.SqlSecurityError):
         sql_security.normalize_allowed_schemas(entries)
+
+
+def test_identifier_regex_uses_fullmatch_not_match():
+    """_SAFE_IDENTIFIER_RE is deliberately written with no ^/$ anchors and is matched with
+    re.fullmatch(), never re.match(). The two are not interchangeable here: in Python, $ matches
+    not only the absolute end of a string but also the position immediately before a single
+    trailing newline, so an anchored ^...$ pattern checked with .match() -- this module's original
+    implementation -- would wrongly treat "tenant_42\n" as equal to "tenant_42". fullmatch() has no
+    such exception: it requires the match to consume the entire string. This test fails against the
+    old ^...$ + .match() combination and passes against the current fullmatch()-based one -- a
+    concrete demonstration, not just an assertion about which method name is called."""
+    # The historical bug, reproduced directly against the exact old pattern shape (anchors + .match()):
+    old_style_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+    assert old_style_re.match("tenant_42\n"), (
+        "sanity check: this is the bug being guarded against -- if this assertion itself starts "
+        "failing, Python's re module semantics have changed and this test should be revisited")
+    # This module's actual, current behavior must not reproduce that bug:
+    assert sql_security._SAFE_IDENTIFIER_RE.fullmatch("tenant_42\n") is None
+    with pytest.raises(sql_security.SqlSecurityError, match="invalid schema name"):
+        sql_security.normalize_allowed_schemas(["tenant_42\n"])
+    # pin_search_path validates every schema name itself, independent of normalize_allowed_schemas,
+    # before it ever touches `cur` -- confirmed here by passing None for cur and seeing the
+    # SqlSecurityError raised before any attempt to call a method on it.
+    with pytest.raises(sql_security.SqlSecurityError, match="invalid schema name"):
+        sql_security.pin_search_path(None, ("tenant_42\n",))
 
 
 @pytest.mark.parametrize("blocked", sorted(sql_security.ALWAYS_BLOCKED_SCHEMAS))
