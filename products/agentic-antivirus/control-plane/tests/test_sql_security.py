@@ -98,6 +98,22 @@ def test_rejects_unsafe_function_calls(query):
         sql_security.validate_read_only_query(query)
 
 
+# A schema-qualified call to the same dangerous function must be caught too: checking only the
+# fully-joined "schema.function" form against a blocklist of bare names (the original bug) let any
+# qualified spelling of a blocked function straight through, since "pg_catalog.pg_sleep" is never
+# equal to "pg_sleep".
+@pytest.mark.parametrize("query", [
+    "SELECT pg_catalog.pg_sleep(100)",
+    'SELECT "pg_catalog".pg_sleep(100)',
+    "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+    "SELECT * FROM alerts WHERE pg_catalog.pg_sleep(1) IS NULL",
+    "SELECT pg_catalog.dblink_exec('host=evil.example', 'DELETE FROM something')",
+])
+def test_rejects_schema_qualified_unsafe_function_calls(query):
+    with pytest.raises(sql_security.SqlSecurityError, match="disallowed function"):
+        sql_security.validate_read_only_query(query)
+
+
 def test_allows_ordinary_functions_in_the_same_shape_of_query():
     # A function-name blocklist is only useful if it doesn't also catch everyday SQL -- this
     # guards against an over-broad match (e.g. matching any function whose name contains "lock").
@@ -148,6 +164,34 @@ def test_placeholder_value_cannot_smuggle_sql_past_the_validator():
     # of what value the caller (eventually, a bound parameter) supplies.
     query = "SELECT * FROM alerts WHERE external_id > %(cursor)s"
     sql_security.validate_read_only_query(query)  # the query is validated once, independent of the bound value
+
+
+# _stub_named_params uses PostgreSQL's own lexer (pglast.scan) rather than a blind regex, precisely
+# so that text which merely *looks like* "%(name)s" inside a string literal, a quoted identifier, a
+# dollar-quoted string, or a comment is left untouched -- the lexer returns each of those as one
+# opaque token, never as the five separate tokens a genuine placeholder tokenizes into. Confirm both
+# that the stub leaves that text alone, and that the containing query still validates correctly (it
+# is ordinary data/comment content, not a second placeholder, and not something that should ever
+# change whether the query is accepted or rejected).
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM alerts WHERE msg = 'literal %(cursor)s text'",
+    "SELECT * FROM alerts -- a comment mentioning %(cursor)s\nWHERE external_id > %(cursor)s",
+    "SELECT * FROM alerts WHERE msg = $$a dollar-quoted %(cursor)s string$$",
+    'SELECT 1 AS "column_%(cursor)s_name" FROM alerts',
+])
+def test_stub_named_params_ignores_lookalike_text_in_literals_identifiers_and_comments(query):
+    stubbed = sql_security._stub_named_params(query)
+    assert "%(cursor)s" in stubbed  # untouched: not a genuine placeholder token
+    sql_security.validate_read_only_query(query)  # must still validate as an ordinary SELECT
+
+
+def test_stub_named_params_handles_placeholder_with_no_preceding_whitespace():
+    # PostgreSQL's lexer merges adjacent operator characters into one token (e.g. "a=%(x)s" lexes
+    # the "=%" as a single multi-character operator), so a correct stub implementation must look at
+    # whether '%' is the *last character* of a token, not assume '%' is always its own token.
+    stubbed = sql_security._stub_named_params("SELECT * FROM alerts WHERE external_id=%(cursor)s")
+    assert stubbed == "SELECT * FROM alerts WHERE external_id='x'"
+    sql_security.validate_read_only_query("SELECT * FROM alerts WHERE external_id=%(cursor)s")
 
 
 # ----------------------------------------------------------------------------- assert_safe_role
@@ -202,3 +246,193 @@ def test_assert_safe_role_rejects_each_unsafe_attribute_individually(pg_conn):
         finally:
             with pg_conn.cursor() as cur:
                 cur.execute(f"DROP ROLE IF EXISTS {role}")
+
+
+def test_assert_safe_role_rejects_noinherit_membership_in_a_superuser_role(pg_conn):
+    """A role whose own pg_roles row has rolsuper=false is still unsafe if it is a *member* of a
+    superuser-equivalent role -- even with NOINHERIT, which grants no privilege automatically but
+    is one SET ROLE away from undoing every check in this module. The original version of
+    assert_safe_role only looked at the connecting role's own five boolean attributes and missed
+    exactly this case."""
+    with pg_conn.cursor() as cur:
+        cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_member")
+        cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_super_target")
+        cur.execute("CREATE ROLE aav_sql_security_test_super_target SUPERUSER")
+        cur.execute("CREATE ROLE aav_sql_security_test_member LOGIN NOSUPERUSER NOINHERIT")
+        cur.execute("GRANT aav_sql_security_test_super_target TO aav_sql_security_test_member")
+    try:
+        info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
+        info["user"] = "aav_sql_security_test_member"
+        with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                with pytest.raises(sql_security.SqlSecurityError, match="superuser-equivalent"):
+                    sql_security.assert_safe_role(cur)
+    finally:
+        with pg_conn.cursor() as cur:
+            cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_member")
+            cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_super_target")
+
+
+@pytest.mark.parametrize("predefined_role", list(sql_security._UNSAFE_PREDEFINED_ROLES))
+def test_assert_safe_role_rejects_membership_in_predefined_privileged_roles(pg_conn, predefined_role):
+    """Membership in a predefined role such as pg_read_server_files or pg_execute_server_program
+    grants a specific dangerous capability outright, independent of the five classic superuser-
+    adjacent attributes -- a role with none of those five set can still read arbitrary files or
+    run an arbitrary server-side program if it belongs to one of these."""
+    role = "aav_sql_security_test_predef"
+    with pg_conn.cursor() as cur:
+        cur.execute(f"DROP ROLE IF EXISTS {role}")
+        cur.execute(f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                    "NOREPLICATION NOBYPASSRLS")
+        cur.execute(f"GRANT {predefined_role} TO {role}")
+    try:
+        info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
+        info["user"] = role
+        with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                with pytest.raises(sql_security.SqlSecurityError, match="predefined privileged role"):
+                    sql_security.assert_safe_role(cur)
+    finally:
+        with pg_conn.cursor() as cur:
+            cur.execute(f"DROP ROLE IF EXISTS {role}")
+
+
+def test_assert_safe_role_accepts_a_role_with_only_ordinary_table_grants(pg_conn):
+    """Negative control: a role that is restricted in every way this function checks, but has an
+    ordinary SELECT grant on a table, must still be accepted -- this function is not supposed to
+    reject every non-superuser role, only ones that are superuser-equivalent directly, by
+    membership, or by predefined-role membership."""
+    with pg_conn.cursor() as cur:
+        cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_ordinary")
+        cur.execute("CREATE ROLE aav_sql_security_test_ordinary LOGIN "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+    try:
+        info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
+        info["user"] = "aav_sql_security_test_ordinary"
+        with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                sql_security.assert_safe_role(cur)  # must not raise
+    finally:
+        with pg_conn.cursor() as cur:
+            cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_ordinary")
+
+
+# ----------------------------------------------------------------------------- pin_search_path /
+# real database-level permission enforcement (not just the parser)
+#
+# These tests use a genuinely multi-schema database and genuinely under-granted roles -- they
+# exercise PostgreSQL's own GRANT/REVOKE system, not app.sql_security's text-level checks, to prove
+# the database itself, not just the structural validator, is a real and independent backstop.
+@pytest.fixture
+def two_tenant_db(pg_conn):
+    """A scratch database with two schemas (tenant_a, tenant_b), each holding a same-named table
+    with a single, distinguishable row, plus two roles: aav_sql_security_test_broad (granted on
+    both schemas, with its own default search_path pointed at tenant_b first -- representing a
+    broadly-provisioned service account) and aav_sql_security_test_narrow (granted on tenant_a
+    only, for a genuine permission-denied check against tenant_b)."""
+    name = "aav_sql_security_two_tenant"
+    with pg_conn.cursor() as cur:
+        cur.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        cur.execute(f"CREATE DATABASE {name}")
+    info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
+    info["dbname"] = name
+    with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA tenant_a")
+            cur.execute("CREATE SCHEMA tenant_b")
+            cur.execute("CREATE TABLE tenant_a.events (id int, msg text)")
+            cur.execute("CREATE TABLE tenant_b.events (id int, msg text)")
+            cur.execute("INSERT INTO tenant_a.events VALUES (1, 'a-event')")
+            cur.execute("INSERT INTO tenant_b.events VALUES (2, 'b-event')")
+            cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_broad")
+            cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_narrow")
+            cur.execute("CREATE ROLE aav_sql_security_test_broad LOGIN "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+            cur.execute("CREATE ROLE aav_sql_security_test_narrow LOGIN "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+            cur.execute(f"GRANT CONNECT ON DATABASE {name} TO aav_sql_security_test_broad, "
+                        "aav_sql_security_test_narrow")
+            cur.execute("GRANT USAGE ON SCHEMA tenant_a, tenant_b TO aav_sql_security_test_broad")
+            cur.execute("GRANT SELECT ON tenant_a.events, tenant_b.events "
+                        "TO aav_sql_security_test_broad")
+            cur.execute("ALTER ROLE aav_sql_security_test_broad SET search_path TO tenant_b, tenant_a")
+            cur.execute("GRANT USAGE ON SCHEMA tenant_a TO aav_sql_security_test_narrow")
+            cur.execute("GRANT SELECT ON tenant_a.events TO aav_sql_security_test_narrow")
+    yield info
+    with pg_conn.cursor() as cur:
+        # Drop the database first: it still holds GRANT CONNECT privilege entries referencing these
+        # roles, and PostgreSQL refuses to drop a role that owns or is granted privileges on objects
+        # that still exist.
+        cur.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_broad")
+        cur.execute("DROP ROLE IF EXISTS aav_sql_security_test_narrow")
+
+
+def test_pin_search_path_overrides_the_connections_own_default(two_tenant_db):
+    """Without pinning, an unqualified 'FROM events' resolves per the *role's* own default
+    search_path (tenant_b first) -- a role that is broadly granted across tenants could easily read
+    the wrong one. pin_search_path must force resolution to exactly the operator's configured
+    allowed_schemas regardless of what the connection's own default says.
+
+    SET LOCAL (what pin_search_path uses) only lasts for the current transaction, so -- just like
+    poll_sql's real usage under "with psycopg.connect(...) as conn:" -- these connections are left
+    in psycopg's default (non-autocommit) mode and each check runs inside its own explicit
+    transaction, committed or rolled back deliberately, rather than relying on autocommit's
+    one-statement-per-transaction behaviour, which would make a SET LOCAL revert before the very
+    next statement runs."""
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "b-event"  # the role's own default, unpinned
+        conn.rollback()
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, frozenset({"tenant_a"}))
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "a-event"  # pinned, overriding the role's own default
+        conn.rollback()
+
+
+def test_pin_search_path_noop_when_allowed_schemas_is_none(two_tenant_db):
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, None)  # no allow-list configured: no-op
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "b-event"  # unchanged: the connection's own default
+        conn.rollback()
+
+
+def test_pin_search_path_empty_allowlist_blocks_all_unqualified_resolution(two_tenant_db):
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, frozenset())
+            with pytest.raises(psycopg.errors.UndefinedTable):
+                cur.execute("SELECT * FROM events")
+        conn.rollback()
+
+
+def test_pin_search_path_rejects_an_invalid_schema_name(two_tenant_db):
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            with pytest.raises(sql_security.SqlSecurityError, match="invalid schema name"):
+                sql_security.pin_search_path(cur, frozenset({"tenant_a; DROP SCHEMA tenant_b"}))
+        conn.rollback()
+
+
+def test_database_itself_denies_a_genuinely_under_granted_role(two_tenant_db):
+    """The real negative-integration-test gap: prove PostgreSQL's own permission system, not just
+    app.sql_security's parser-level checks, denies cross-tenant access. This connects as a role
+    that was never granted anything on tenant_b and issues the query directly against psycopg,
+    bypassing validate_read_only_query entirely -- demonstrating that even if the structural
+    validator had a gap, the database's own GRANTs are a real, independent backstop."""
+    info = dict(two_tenant_db, user="aav_sql_security_test_narrow")
+    with psycopg.connect(**info, row_factory=dict_row, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="tenant_b"):
+                cur.execute("SELECT * FROM tenant_b.events")
+        with conn.cursor() as cur:  # the role's own granted schema still works
+            cur.execute("SELECT * FROM tenant_a.events")
+            assert cur.fetchall()[0]["msg"] == "a-event"
