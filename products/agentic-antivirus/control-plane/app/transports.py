@@ -117,23 +117,30 @@ def poll_sql(integ: dict, secret: str, *, check_egress: bool = True) -> tuple[li
     from psycopg.rows import dict_row
     cfg = integ["config"]
     query = (cfg.get("query") or "").strip()
-    allowed_schemas = cfg.get("allowed_schemas")
-    sql_security.validate_read_only_query(
-        query, allowed_schemas=frozenset(allowed_schemas) if allowed_schemas is not None else None)
+    # Validated and normalized once, here, before anything else -- including before check_egress
+    # opens any network path at all -- rather than the two independent, unvalidated
+    # frozenset(allowed_schemas) conversions this used to do (one for validate_read_only_query, a
+    # second, separately, for pin_search_path). A single normalized value used by both means a
+    # malformed config.allowed_schemas (not a list; a bare string, which Python would otherwise
+    # silently split into one "schema" per character; a non-string entry; an attempt to re-allow a
+    # system catalog schema) fails this poll loudly and consistently, as early as possible, instead
+    # of being silently reinterpreted by each call site in its own way. See
+    # app.sql_security.normalize_allowed_schemas for exactly what is and is not accepted.
+    allowed_schemas = sql_security.normalize_allowed_schemas(cfg.get("allowed_schemas"))
+    sql_security.validate_read_only_query(query, allowed_schemas=allowed_schemas)
     if check_egress:
         netpolicy.check_endpoint(integ["endpoint"], allow_private=bool(cfg.get("private_network_approved")))
     info = psycopg.conninfo.conninfo_to_dict(integ["endpoint"])
     if secret:
         info["password"] = secret
     cursor_col = cfg.get("cursor_column", "external_id")
-    allowed_schemas_frozen = frozenset(allowed_schemas) if allowed_schemas is not None else None
     with psycopg.connect(**info, connect_timeout=10, row_factory=dict_row) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
             sql_security.assert_safe_role(cur)
             cur.execute("SET LOCAL statement_timeout = '15s'")
             cur.execute("SET LOCAL lock_timeout = '5s'")
-            sql_security.pin_search_path(cur, allowed_schemas_frozen)
+            sql_security.pin_search_path(cur, allowed_schemas)
             # `query` is itself operator-authored SQL text (it's the thing being wrapped, not a
             # value), so it cannot be passed as a bound parameter the way `cursor` is below -- this
             # is the one place it is interpolated into the statement text. Bandit's B608 rule
