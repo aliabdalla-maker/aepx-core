@@ -334,14 +334,17 @@ class _Collector(visitors.Visitor):
             self.schemas_referenced.add(node.schemaname)
 
 
-def validate_read_only_query(query: str, *, allowed_schemas: frozenset[str] | None = None) -> None:
+def validate_read_only_query(query: str, *, allowed_schemas: tuple[str, ...] | frozenset[str] | None = None) -> None:
     """Raise SqlSecurityError unless `query` is structurally a single, read-only SELECT.
 
-    allowed_schemas, when given, is the operator-configured allow-list for this integration
-    (config.allowed_schemas in transports.poll_sql); a table reference qualified with any other
-    schema name is rejected. When allowed_schemas is None, unqualified table references (the
-    common case: "FROM alerts") and qualified references to any schema are both accepted except
-    for ALWAYS_BLOCKED_SCHEMAS, which are rejected either way.
+    allowed_schemas, when given, is the operator-configured allow-list for this integration --
+    normalize_allowed_schemas()'s return value, in real usage (config.allowed_schemas in
+    transports.poll_sql). A table reference qualified with any other schema name is rejected. When
+    allowed_schemas is None, unqualified table references (the common case: "FROM alerts") and
+    qualified references to any schema are both accepted except for ALWAYS_BLOCKED_SCHEMAS, which
+    are rejected either way. Membership is all this function needs, so any ordered or unordered
+    container of schema-name strings works here; pin_search_path(), not this function, is where
+    the container's order actually matters.
 
     This function only ever looks at the text of the query. It says nothing about what the
     connected role can actually read -- pin_search_path() and the role's own GRANTs (verified by
@@ -408,9 +411,76 @@ def validate_read_only_query(query: str, *, allowed_schemas: frozenset[str] | No
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 
-def pin_search_path(cur, allowed_schemas: frozenset[str] | None) -> None:
-    """Constrain unqualified table references to exactly `allowed_schemas` for the rest of the
-    current transaction.
+def normalize_allowed_schemas(allowed_schemas: object) -> tuple[str, ...] | None:
+    """Validate and normalize the raw, operator-supplied config.allowed_schemas value into the
+    ordered tuple of schema names that validate_read_only_query() and pin_search_path() both
+    expect. transports.poll_sql previously did `frozenset(allowed_schemas)` twice, independently,
+    with no validation at all -- this centralizes that into one place that rejects a malformed
+    value outright instead of silently reinterpreting it.
+
+    The single most consequential misconfiguration this closes: in Python, a plain string is
+    itself a sequence of its own characters, so an operator who writes a config value of
+    "public" where a list was intended -- allowed_schemas: "public" instead of
+    allowed_schemas: ["public"] in a YAML/JSON template, an easy mistake -- would otherwise
+    silently become frozenset("public") == {'p', 'u', 'b', 'l', 'i', 'c'}: six single-letter
+    "schemas," every one of them a syntactically valid identifier, so nothing downstream would
+    raise. The practical effect is two silent failures at once: a legitimate qualified reference
+    to the real "public" schema is wrongly rejected (the string "public" is not a member of that
+    six-character set), while pin_search_path pins the transaction's search_path to six
+    nonexistent single-letter schemas instead of failing loudly. Rejecting a bare str/bytes
+    outright, rather than iterating it, closes that gap at the one place it can be caught early
+    and clearly, before any connection is even opened.
+
+    Order is preserved -- returned as a tuple, not a frozenset -- because it is operator-
+    meaningful: when the same table name exists in more than one of the operator's allowed
+    schemas, the order pin_search_path writes into search_path is what determines which one an
+    unqualified reference resolves against first. Discarding that order here (as the previous
+    frozenset(...) conversion did) and letting pin_search_path re-derive its own order via
+    sorted() would silently substitute alphabetical precedence for whatever precedence the
+    operator actually configured.
+
+    Also rejects any entry in ALWAYS_BLOCKED_SCHEMAS outright (not just at query-validation time):
+    an operator cannot re-allow pg_catalog, information_schema, or pg_toast merely by listing one
+    of them in allowed_schemas -- that allow-list is supposed to narrow access, never broaden it
+    past what is always blocked. Duplicate entries are silently deduplicated, keeping the first
+    occurrence's position, since a repeated schema name is redundant but not itself a sign of
+    misconfiguration."""
+    if allowed_schemas is None:
+        return None
+    if isinstance(allowed_schemas, (str, bytes)):
+        raise SqlSecurityError(
+            "config.allowed_schemas must be a list of schema names, not a single string or bytes "
+            f"value ({allowed_schemas!r}) -- in Python a bare string is itself a sequence of "
+            "characters and would otherwise be silently split into one 'schema' per character")
+    try:
+        items = list(allowed_schemas)
+    except TypeError as exc:
+        raise SqlSecurityError(
+            "config.allowed_schemas must be a list of schema names, got "
+            f"{type(allowed_schemas).__name__}") from exc
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise SqlSecurityError(
+                f"config.allowed_schemas entries must be strings, got {item!r} "
+                f"({type(item).__name__})")
+        if not _SAFE_IDENTIFIER_RE.match(item):
+            raise SqlSecurityError(
+                f"config.allowed_schemas contains an invalid schema name: {item!r}")
+        if item in ALWAYS_BLOCKED_SCHEMAS:
+            raise SqlSecurityError(
+                f"config.allowed_schemas must not include {item!r}: system catalog schemas are "
+                "always blocked and cannot be re-allowed by configuration")
+        if item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    return tuple(normalized)
+
+
+def pin_search_path(cur, allowed_schemas: tuple[str, ...] | frozenset[str] | None) -> None:
+    """Constrain unqualified table references to exactly `allowed_schemas`, in the order given,
+    for the rest of the current transaction.
 
     validate_read_only_query() can only reject a *qualified* reference to a disallowed schema
     (e.g. "FROM other_tenant.events") -- an unqualified reference ("FROM events") resolves according
@@ -425,15 +495,36 @@ def pin_search_path(cur, allowed_schemas: frozenset[str] | None) -> None:
     connection's next use. When allowed_schemas is None (the operator did not configure an
     allow-list), this is a no-op -- the connection's own default search_path applies, matching
     validate_read_only_query()'s behaviour of accepting any non-blocked schema in that case. When
-    allowed_schemas is an empty frozenset, search_path is pinned to nothing, so no unqualified
-    reference can resolve at all and the query must fully qualify every table it reads."""
+    allowed_schemas is empty, search_path is pinned to nothing, so no unqualified reference can
+    resolve at all and the query must fully qualify every table it reads.
+
+    The schemas are written into search_path in the order `allowed_schemas` is iterated, not
+    re-sorted -- real callers pass normalize_allowed_schemas()'s return value, which preserves the
+    operator's own configured order, and that order is exactly what determines which schema an
+    unqualified reference resolves against first when more than one of the allowed schemas has a
+    same-named table. This function still independently validates each schema name's shape itself
+    (not just trusting a caller that already went through normalize_allowed_schemas), since it is
+    public and interpolates directly into SQL text.
+
+    Note on what SET LOCAL search_path cannot override: PostgreSQL always implicitly searches
+    pg_catalog, and the session's own temporary-table schema (pg_temp) if one exists, ahead of
+    whatever search_path says, regardless of this function's output -- that is a PostgreSQL
+    behaviour, not a configurable search_path entry, so it cannot be "pinned away" from here.
+    validate_read_only_query()'s ALWAYS_BLOCKED_SCHEMAS check is what keeps a *qualified*
+    pg_catalog reference out of config.query; an *unqualified* reference can only resolve into a
+    session's own temporary table if something in that same session created one first, which the
+    single-statement, read-only contract this module enforces does not allow config.query itself
+    to do. Where the provisioned role is additionally not trusted to never end up on a connection
+    that executes other statements first, docs/runbooks/aav-sql-pull-integration.md recommends
+    revoking TEMP on the database from that role as a belt-and-suspenders measure this module
+    cannot enforce from inside a single query's text."""
     if allowed_schemas is None:
         return
     for schema in allowed_schemas:
-        if not _SAFE_IDENTIFIER_RE.match(schema):
+        if not isinstance(schema, str) or not _SAFE_IDENTIFIER_RE.match(schema):
             raise SqlSecurityError(
                 f"config.allowed_schemas contains an invalid schema name: {schema!r}")
-    search_path = ", ".join(f'"{schema}"' for schema in sorted(allowed_schemas))
+    search_path = ", ".join(f'"{schema}"' for schema in allowed_schemas)
     cur.execute(f"SET LOCAL search_path TO {search_path}" if search_path else "SET LOCAL search_path TO ''")
 
 
