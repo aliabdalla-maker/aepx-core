@@ -9,8 +9,10 @@ disposable PostgreSQL instance.
 """
 from __future__ import annotations
 
+import re
 import uuid
 
+import pglast
 import psycopg
 import pytest
 from psycopg.rows import dict_row
@@ -325,6 +327,99 @@ def test_stub_named_params_collapses_doubled_percent_signs_to_match_what_psycopg
     sql_security.validate_read_only_query(
         "SELECT * FROM alerts WHERE msg LIKE 'A%%B' -- a comment with %% too\n"
         "AND external_id::int %% 5 = %(cursor)s")
+
+
+# ----------------------------------------------------------------------- true differential testing
+#
+# The tests above confirm _stub_named_params produces the *string* psycopg is expected to send.
+# These go one step further and prove it directly: feed the same query through psycopg's own query-
+# rewriting machinery (psycopg._queries.PostgresQuery, the exact code path cur.execute() uses to turn
+# "%(cursor)s"/"%%"-bearing text into the $-numbered, extended-protocol statement actually sent over
+# the wire) with the same {"cursor": ...} parameter dict poll_sql always supplies, then parse *both*
+# that real, psycopg-rewritten text (with its $1 marker canonicalized to the same 'x' literal this
+# module's stub uses) and this module's own stubbed text with the real PostgreSQL grammar (pglast),
+# and assert the two parse trees -- not just the two strings -- are structurally identical. A parse-
+# tree comparison catches anything a plain string comparison could miss (for instance two different
+# token sequences that happen to parse to the same AST, or vice versa) and is the strongest evidence
+# available, short of a live PostgreSQL connection, that "the query this module validates is the
+# query psycopg will actually execute."
+def _real_psycopg_rewrite(query: str, params: dict) -> str:
+    """Return the exact query text psycopg's own query-rewriting layer produces for `query` and
+    `params` -- the same code path app.transports.poll_sql's cur.execute(query, {"cursor": ...})
+    uses internally, before the text (with $1/$2/... extended-protocol parameter markers in place of
+    each %(name)s) is sent to the server. Exercised directly, with no live connection needed:
+    psycopg's Transformer/PostgresQuery pair only need a parameter dict and the raw query text --
+    the actual network round trip happens later, inside psycopg's Cursor.execute(), and is not part
+    of what this function (or PostgresQuery.convert()) does."""
+    from psycopg._queries import PostgresQuery
+    from psycopg._transformer import Transformer
+    pg_query = PostgresQuery(Transformer())
+    pg_query.convert(query.encode("utf-8"), params)
+    return pg_query.query.decode("utf-8")
+
+
+def _canonicalize_param_markers(rewritten: str) -> str:
+    """Replace every psycopg extended-protocol parameter marker ($1, $2, ...) with the same harmless
+    string literal ('x') this module's _stub_named_params substitutes for %(cursor)s, so the real,
+    psycopg-rewritten query text and this module's stubbed text can be compared on equal footing: a
+    real PostgreSQL connection would bind an actual value to $1 over the wire, never a literal 'x',
+    but structurally (for parse-tree comparison purposes) a bound parameter occupies exactly the
+    position an equivalent literal would, and $N is itself valid PostgreSQL parameter-reference
+    syntax that pglast can parse on its own -- this substitution exists only to make the comparison
+    exact, not to work around any parsing limitation."""
+    return re.sub(r"\$\d+", "'x'", rewritten)
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM alerts",                                                      # no placeholder at all
+    "SELECT * FROM alerts WHERE external_id > %(cursor)s",                       # a genuine placeholder, no %%
+    "SELECT * FROM alerts WHERE msg LIKE 'A%%B'",                                # LIKE wildcard, no placeholder
+    "SELECT * FROM alerts WHERE msg LIKE 'A%%B' AND external_id > %(cursor)s",   # LIKE wildcard + placeholder
+    "SELECT * FROM alerts WHERE external_id::int %% 5 = 0",                     # modulo operator, no placeholder
+    "SELECT * FROM alerts WHERE external_id::int %% 5 = %(cursor)s",            # modulo operator + placeholder
+    "SELECT * FROM alerts WHERE msg = 'a %%(cursor)s literal' AND external_id > %(cursor)s",
+    # ^ an escaped, placeholder-*shaped* literal (a doubled '%' followed by ordinary text that
+    # happens to spell "(cursor)s") alongside a genuine placeholder elsewhere in the same query.
+    "SELECT * FROM alerts WHERE msg LIKE 'a%%%%b'",                             # consecutive doubled percent signs
+    "SELECT * FROM alerts WHERE msg LIKE 'ends in a percent %%'",               # a trailing doubled percent sign
+    "SELECT * FROM alerts WHERE msg = 'héllo wörld: 日本語 ünïcode'",             # non-ASCII content, no placeholder
+    "SELECT * FROM alerts WHERE msg = 'héllo wörld: 日本語' AND external_id > %(cursor)s",  # non-ASCII + placeholder
+])
+def test_stub_named_params_structurally_matches_what_psycopg_actually_sends(query):
+    """The real differential test: parse *both* texts with the real PostgreSQL grammar (pglast) and
+    compare the resulting parse trees, not just the strings, for every representative case called
+    out by name in the production-security programme -- escaped percent signs, the modulo operator,
+    LIKE wildcards, escaped placeholder-shaped text, consecutive and trailing percent signs, queries
+    with and without a bound placeholder, and non-ASCII (Unicode) content."""
+    stubbed = sql_security._stub_named_params(query)
+    real_rewritten = _real_psycopg_rewrite(query, {"cursor": "sentinel-cursor-value"})
+    real_canonical = _canonicalize_param_markers(real_rewritten)
+    assert pglast.parse_sql(stubbed) == pglast.parse_sql(real_canonical), (stubbed, real_canonical)
+    # And, independently, that the stubbed text is itself accepted as safe, ordinary SQL -- the
+    # structural-equivalence proof above is only meaningful for a query this module actually allows.
+    sql_security.validate_read_only_query(query)
+
+
+def test_stub_named_params_structurally_matches_psycopg_for_the_complete_wrapped_poll_sql_statement():
+    """app.transports.poll_sql never executes the operator's query text alone -- it always wraps it
+    exactly as follows (see poll_sql's own cur.execute call):
+
+        f"SELECT * FROM ({query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}"
+
+    before handing the wrapped statement to psycopg with the same {"cursor": ...} parameter dict.
+    Confirm the equivalence proof above holds for that *complete* wrapped statement, not merely the
+    inner, operator-authored query in isolation -- the wrapping syntax itself (the outer SELECT, the
+    "q" alias, the LIMIT clause) is also part of what pglast parses and psycopg executes, and must
+    itself survive the round trip unchanged alongside the operator's own %%/%(cursor)s handling."""
+    from app.transports import MAX_POLL_ROWS
+    inner_query = "SELECT * FROM alerts WHERE msg LIKE 'A%%B' AND external_id::int %% 5 = %(cursor)s"
+    # Mirrors poll_sql's own wrapping exactly, with static test data (never untrusted input) --
+    # nosec: this is the same pattern production's own poll_sql already justifies at its call site.
+    wrapped = f"SELECT * FROM ({inner_query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}"  # nosec B608
+    stubbed = sql_security._stub_named_params(wrapped)
+    real_rewritten = _real_psycopg_rewrite(wrapped, {"cursor": "sentinel-cursor-value"})
+    real_canonical = _canonicalize_param_markers(real_rewritten)
+    assert pglast.parse_sql(stubbed) == pglast.parse_sql(real_canonical), (stubbed, real_canonical)
 
 
 # ----------------------------------------------------------------------------- assert_safe_role
