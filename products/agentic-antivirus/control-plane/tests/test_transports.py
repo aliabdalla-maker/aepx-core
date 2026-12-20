@@ -110,6 +110,72 @@ def test_sql_pull_with_cursor(new_account, source_db):
     assert integrations is not None
 
 
+@pytest.fixture
+def multi_schema_source_db():
+    """A scratch database with the *same* table name ("events") in two schemas, and a role
+    (aav_poll_scoped) that is only granted on the "tenant_a" schema -- but whose own default
+    search_path lists both schemas, tenant_b first. This is deliberately adversarial: if
+    config.allowed_schemas were not actually enforced on the connection (not just checked against
+    the query text), an unqualified "FROM events" could silently resolve against tenant_b's row
+    instead of the operator's intended tenant_a, or (if the role were ever broadly granted) leak
+    data across tenants through nothing more than an unqualified table name."""
+    name = "aav_src_multi_schema"
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
+        c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        c.execute(f"CREATE DATABASE {name}")
+    info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
+    info["dbname"] = name
+    with psycopg.connect(**info, autocommit=True) as c:
+        c.execute("CREATE SCHEMA tenant_a")
+        c.execute("CREATE SCHEMA tenant_b")
+        c.execute("CREATE TABLE tenant_a.events (id serial, external_id text, category text, "
+                  "severity text, observed_at timestamptz)")
+        c.execute("CREATE TABLE tenant_b.events (id serial, external_id text, category text, "
+                  "severity text, observed_at timestamptz)")
+        c.execute("INSERT INTO tenant_a.events (external_id, category, severity, observed_at) "
+                  "VALUES ('a-0001', 'port_scan', 'high', now())")
+        c.execute("INSERT INTO tenant_b.events (external_id, category, severity, observed_at) "
+                  "VALUES ('b-0001', 'port_scan', 'high', now())")
+        c.execute("DROP ROLE IF EXISTS aav_poll_scoped")
+        c.execute("CREATE ROLE aav_poll_scoped LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                  "NOREPLICATION NOBYPASSRLS")
+        c.execute(f"GRANT CONNECT ON DATABASE {name} TO aav_poll_scoped")
+        c.execute("GRANT USAGE ON SCHEMA tenant_a, tenant_b TO aav_poll_scoped")
+        c.execute("GRANT SELECT ON tenant_a.events, tenant_b.events TO aav_poll_scoped")
+        c.execute("ALTER ROLE aav_poll_scoped SET search_path TO tenant_b, tenant_a")
+    ro_info = dict(info, user="aav_poll_scoped")
+    yield ro_info
+    with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
+        c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        c.execute("DROP ROLE IF EXISTS aav_poll_scoped")
+
+
+def test_sql_pull_allowed_schemas_pins_unqualified_table_resolution(new_account, multi_schema_source_db):
+    """End-to-end (through transports.poll_integration, not just app.sql_security directly):
+    config.allowed_schemas=["tenant_a"] must make an unqualified "FROM events" resolve against
+    tenant_a even though the connected role's own default search_path lists tenant_b first. Without
+    app.sql_security.pin_search_path actually being wired into poll_sql, this poll would silently
+    ingest tenant_b's row instead."""
+    admin = new_account("sqlpull-scoped")
+    db = multi_schema_source_db
+    endpoint = f"postgresql://{db['user']}@/{db['dbname']}?host={db.get('host', '/tmp/pg')}&port={db.get('port', 5432)}"
+    query = "SELECT external_id, category, severity, observed_at FROM events WHERE external_id > %(cursor)s ORDER BY external_id"
+    integ = _integration(admin, "firewall", "sql", endpoint=endpoint,
+                         config={"query": query, "allowed_schemas": ["tenant_a"]})
+    import uuid
+    r = transports.poll_integration(uuid.UUID(integ["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
+    # Exactly tenant_a's one row, never tenant_b's -- if pinning had failed open and the unqualified
+    # "FROM events" had instead resolved against the role's own default search_path (tenant_b
+    # first), this would report received == 1 for the *wrong* tenant's row instead.
+    assert r["ok"] is True and r["received"] == 1 and r["ingested"] == 1, r
+    # The decisive second check: re-polling with the cursor now advanced past "a-0001" finds
+    # nothing further. "b-0001" is lexically greater than "a-0001", so if the first poll had instead
+    # (incorrectly) ingested tenant_b's row, or if pinning leaked and a second resolution attempt
+    # reached tenant_b, this second poll would find it.
+    again = transports.poll_integration(uuid.UUID(integ["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
+    assert again["received"] == 0, again
+
+
 class FakeIMAP:
     """Stands in for imaplib.IMAP4_SSL: the poller's IMAP command sequence and flag handling."""
 
