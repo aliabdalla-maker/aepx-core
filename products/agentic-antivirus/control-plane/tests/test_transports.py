@@ -57,19 +57,32 @@ def test_grpc_ingest(new_account, grpc_port):
 
 @pytest.fixture(scope="module")
 def source_db():
+    """A scratch database with one table of 'firewall events' and two roles: the admin connection
+    used to set the fixture up, and a dedicated least-privilege role (aav_poll_ro) that only has
+    SELECT on fw_events -- a SQL pull integration is meant to be configured with a role like this
+    one, never the database's own superuser, and app.sql_security.assert_safe_role (BANDIT-16)
+    refuses to poll with a role that is not least-privilege. The tests below connect as
+    aav_poll_ro, the same way a real integration would."""
     name = "aav_src_signals"
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name}")
         c.execute(f"CREATE DATABASE {name}")
+        c.execute("DROP ROLE IF EXISTS aav_poll_ro")
+        c.execute("CREATE ROLE aav_poll_ro LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
     info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
     info["dbname"] = name
     with psycopg.connect(**info, autocommit=True) as c:
         c.execute("CREATE TABLE fw_events (id serial, kind text, sev text, at timestamptz, src text)")
         c.execute("INSERT INTO fw_events (kind, sev, at, src) VALUES ('port_scan','medium',now(),'10.0.0.5'),"
                   "('lateral_movement','high',now(),'10.0.0.9'),('bogus','high',now(),'x')")
-    yield info
+        c.execute("GRANT CONNECT ON DATABASE %s TO aav_poll_ro" % name)
+        c.execute("GRANT USAGE ON SCHEMA public TO aav_poll_ro")
+        c.execute("GRANT SELECT ON fw_events TO aav_poll_ro")
+    ro_info = dict(info, user="aav_poll_ro")
+    yield ro_info
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        c.execute("DROP ROLE IF EXISTS aav_poll_ro")
 
 
 def test_sql_pull_with_cursor(new_account, source_db):
