@@ -9,7 +9,25 @@ Pull (python -m app.admin poll-integrations, or every AAV_POLL_SECONDS in the co
 - SQL: protocol "sql", endpoint postgresql://user@host:5432/db, credential = password. config.query is one SELECT
   returning the canonical columns (external_id, category, severity, observed_at, and optionally asset,
   device_hostname, device_ip, user_ref, confirmed, data) with a %(cursor)s parameter; config.cursor_column (default
-  external_id) advances the cursor. Runs in a READ ONLY transaction with a statement timeout.
+  external_id) advances the cursor. config.query is validated structurally (app.sql_security, BANDIT-16) against
+  the real PostgreSQL grammar before it is ever executed: it must be exactly one SELECT, with no nested
+  data-modifying statement (e.g. a writable CTE), no row locking, no call to a function that can read a local file
+  or reach another server, and no reference to a system catalog schema (optionally further restricted by
+  config.allowed_schemas, in both its qualified-reference and bare-function-name forms). When config.allowed_schemas
+  is set, app.sql_security.pin_search_path additionally SETs the transaction's search_path to exactly that list, so
+  an *unqualified* table reference ("FROM alerts") cannot resolve against a same-named table in some other schema
+  the connection's own default search_path happens to expose -- the query-text check alone can only catch a
+  qualified escape, not an unqualified one. Runs in a READ ONLY transaction, with connection, statement and lock
+  timeouts, against a role that is itself verified (app.sql_security.assert_safe_role) to carry none of Postgres's
+  superuser-adjacent attributes, directly or by role membership (including a NOINHERIT membership in a
+  superuser-equivalent role, which grants no privilege automatically but is one SET ROLE away from everything this
+  module checks), and to not belong to a predefined role (pg_read_server_files, pg_read_all_data, etc.) that grants
+  file, program-execution or whole-database access outright -- the database credential configured for this
+  integration is still expected to be a dedicated, least-privilege, read-only role, scoped by real GRANTs to only
+  the schema(s)/table(s) this integration needs (see docs/runbooks/aav-sql-pull-integration.md); these application-
+  level checks exist to fail the poll loudly if that provisioning is wrong, not to be the only thing standing
+  between config.query and a privileged connection -- PostgreSQL's own permission system is what actually enforces
+  a role's table/schema access regardless of what any text-level check misses.
 - MQTT (IoT), AMQP and SFTP: see poll_mqtt, poll_amqp, poll_sftp below.
 - IMAP: protocol "imap" on an email integration, endpoint imaps://host:993, config.username, config.mailbox
   (default INBOX), credential = password. Each unseen message becomes a phishing_report (malicious_url when a URL
@@ -33,7 +51,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app import db, netpolicy
+from app import db, netpolicy, sql_security
 from app.routers import integrations as integ_mod
 
 log = logging.getLogger("aav.transports")
@@ -99,8 +117,17 @@ def poll_sql(integ: dict, secret: str, *, check_egress: bool = True) -> tuple[li
     from psycopg.rows import dict_row
     cfg = integ["config"]
     query = (cfg.get("query") or "").strip()
-    if not re.match(r"(?is)^select\s", query) or ";" in query.rstrip(";"):
-        raise ValueError("config.query must be a single SELECT statement")
+    # Validated and normalized once, here, before anything else -- including before check_egress
+    # opens any network path at all -- rather than the two independent, unvalidated
+    # frozenset(allowed_schemas) conversions this used to do (one for validate_read_only_query, a
+    # second, separately, for pin_search_path). A single normalized value used by both means a
+    # malformed config.allowed_schemas (not a list; a bare string, which Python would otherwise
+    # silently split into one "schema" per character; a non-string entry; an attempt to re-allow a
+    # system catalog schema) fails this poll loudly and consistently, as early as possible, instead
+    # of being silently reinterpreted by each call site in its own way. See
+    # app.sql_security.normalize_allowed_schemas for exactly what is and is not accepted.
+    allowed_schemas = sql_security.normalize_allowed_schemas(cfg.get("allowed_schemas"))
+    sql_security.validate_read_only_query(query, allowed_schemas=allowed_schemas)
     if check_egress:
         netpolicy.check_endpoint(integ["endpoint"], allow_private=bool(cfg.get("private_network_approved")))
     info = psycopg.conninfo.conninfo_to_dict(integ["endpoint"])
@@ -110,9 +137,27 @@ def poll_sql(integ: dict, secret: str, *, check_egress: bool = True) -> tuple[li
     with psycopg.connect(**info, connect_timeout=10, row_factory=dict_row) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
+            sql_security.assert_safe_role(cur)
             cur.execute("SET LOCAL statement_timeout = '15s'")
-            cur.execute(f"SELECT * FROM ({query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}",
-                        {"cursor": cfg.get("poll_cursor", cfg.get("initial_cursor", ""))})
+            cur.execute("SET LOCAL lock_timeout = '5s'")
+            sql_security.pin_search_path(cur, allowed_schemas)
+            # `query` is itself operator-authored SQL text (it's the thing being wrapped, not a
+            # value), so it cannot be passed as a bound parameter the way `cursor` is below -- this
+            # is the one place it is interpolated into the statement text. Bandit's B608 rule
+            # cannot see that; the actual control is not this comment, it is everything that ran
+            # before this line: by this point `query` has been confirmed, against the real
+            # PostgreSQL grammar, to be a single read-only SELECT with no nested write, no locking,
+            # no disallowed function call (qualified or bare), and no disallowed schema reference;
+            # the transaction's search_path has been pinned so an unqualified table reference
+            # cannot silently escape config.allowed_schemas; the connected role has been confirmed
+            # to be least-privilege, directly and by role membership; and MAX_POLL_ROWS is this
+            # module's own constant, never input. See app/sql_security.py's module docstring and
+            # tests/test_sql_security.py for what each of those layers does and does not cover, and
+            # docs/runbooks/aav-sql-pull-integration.md for the actual database GRANTs an operator
+            # must still provision -- which is the layer no text-level check can substitute for.
+            cur.execute(
+                f"SELECT * FROM ({query.rstrip(';')}) q LIMIT {MAX_POLL_ROWS}",  # nosec B608 -- validated above, see comment
+                {"cursor": cfg.get("poll_cursor", cfg.get("initial_cursor", ""))})
             rows = cur.fetchall()
     last = rows[-1][cursor_col] if rows and cursor_col in rows[-1] else cfg.get("poll_cursor")
     return rows, (str(last) if last is not None else None)
