@@ -682,3 +682,108 @@ def test_database_itself_denies_a_genuinely_under_granted_role(two_tenant_db):
         with conn.cursor() as cur:  # the role's own granted schema still works
             cur.execute("SELECT * FROM tenant_a.events")
             assert cur.fetchall()[0]["msg"] == "a-event"
+
+
+# ----------------------------------------------------------------------------- normalize_allowed_schemas
+# Section 3 (schema policy enforcement): config.allowed_schemas previously reached both
+# validate_read_only_query and pin_search_path via two independent, unvalidated
+# frozenset(allowed_schemas) conversions in transports.poll_sql -- no check that the raw config
+# value was even a list, let alone a list of valid schema-name strings. These tests cover
+# normalize_allowed_schemas, the single validation point that replaced both conversions.
+def test_normalize_allowed_schemas_accepts_none():
+    assert sql_security.normalize_allowed_schemas(None) is None
+
+
+def test_normalize_allowed_schemas_preserves_operator_specified_order():
+    # A list, a tuple, and a generator (anything iterable) -- order preserved, not alphabetized.
+    assert sql_security.normalize_allowed_schemas(["tenant_b", "tenant_a"]) == ("tenant_b", "tenant_a")
+    assert sql_security.normalize_allowed_schemas(("zz", "aa")) == ("zz", "aa")
+    assert sql_security.normalize_allowed_schemas(s for s in ["zz", "aa"]) == ("zz", "aa")
+
+
+def test_normalize_allowed_schemas_deduplicates_keeping_first_occurrence():
+    assert sql_security.normalize_allowed_schemas(["tenant_b", "tenant_a", "tenant_b"]) == ("tenant_b", "tenant_a")
+
+
+def test_normalize_allowed_schemas_rejects_a_bare_string():
+    # The core bug this closes: a plain string is itself a sequence of characters in Python, so an
+    # operator config value of allowed_schemas: "public" (instead of ["public"]) must be rejected
+    # outright, not silently reinterpreted as frozenset("public") == {'p','u','b','l','i','c'}.
+    with pytest.raises(sql_security.SqlSecurityError, match="not a single string"):
+        sql_security.normalize_allowed_schemas("public")
+
+
+def test_normalize_allowed_schemas_rejects_bytes():
+    with pytest.raises(sql_security.SqlSecurityError, match="not a single string"):
+        sql_security.normalize_allowed_schemas(b"public")
+
+
+@pytest.mark.parametrize("bad", [123, 3.14, True, object()])
+def test_normalize_allowed_schemas_rejects_non_iterable_types(bad):
+    with pytest.raises(sql_security.SqlSecurityError):
+        sql_security.normalize_allowed_schemas(bad)
+
+
+@pytest.mark.parametrize("entries", [
+    [123],                      # non-string entry
+    [None],
+    [""],                       # empty string: not a valid identifier
+    ["tenant-42"],               # hyphen is not a valid unquoted identifier character
+    ["tenant 42"],               # whitespace
+    ["tenant_42; DROP SCHEMA tenant_43"],
+    ["a" * 64],                  # 64 bytes: one over the 63-byte PostgreSQL identifier limit
+])
+def test_normalize_allowed_schemas_rejects_malformed_entries(entries):
+    with pytest.raises(sql_security.SqlSecurityError):
+        sql_security.normalize_allowed_schemas(entries)
+
+
+@pytest.mark.parametrize("blocked", sorted(sql_security.ALWAYS_BLOCKED_SCHEMAS))
+def test_normalize_allowed_schemas_rejects_always_blocked_schemas(blocked):
+    # An operator cannot widen access to a system catalog schema merely by listing it in
+    # allowed_schemas -- the allow-list is only ever supposed to narrow access.
+    with pytest.raises(sql_security.SqlSecurityError, match="always blocked"):
+        sql_security.normalize_allowed_schemas(["tenant_42", blocked])
+
+
+def test_normalize_allowed_schemas_accepts_a_valid_list():
+    assert sql_security.normalize_allowed_schemas(["tenant_42", "shared"]) == ("tenant_42", "shared")
+
+
+def test_pin_search_path_honours_operator_specified_order_not_alphabetical(two_tenant_db):
+    """The previous implementation re-sorted allowed_schemas alphabetically inside pin_search_path
+    (sorted(allowed_schemas)), discarding whatever order the operator actually configured. Both
+    tenant_a and tenant_b hold a same-named "events" table with a distinguishable row, so which one
+    an unqualified "FROM events" resolves against is a direct, observable proof of which schema is
+    actually searched first -- this fails if pin_search_path silently alphabetizes again."""
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, ("tenant_b", "tenant_a"))  # tenant_b first, operator's choice
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "b-event"
+        conn.rollback()
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, ("tenant_a", "tenant_b"))  # reversed: tenant_a first
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "a-event"
+        conn.rollback()
+
+
+def test_normalize_allowed_schemas_output_is_accepted_end_to_end_by_both_functions(two_tenant_db):
+    """The normalized tuple normalize_allowed_schemas() returns is exactly what both
+    validate_read_only_query() and pin_search_path() are meant to be called with in real usage
+    (transports.poll_sql) -- proven here by actually calling both with its output, against a real
+    database, rather than only asserting on normalize_allowed_schemas()'s return value in
+    isolation."""
+    allowed = sql_security.normalize_allowed_schemas(["tenant_a"])
+    sql_security.validate_read_only_query("SELECT * FROM tenant_a.events", allowed_schemas=allowed)
+    with pytest.raises(sql_security.SqlSecurityError, match="disallowed schema"):
+        sql_security.validate_read_only_query("SELECT * FROM tenant_b.events", allowed_schemas=allowed)
+    info = dict(two_tenant_db, user="aav_sql_security_test_broad")
+    with psycopg.connect(**info, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            sql_security.pin_search_path(cur, allowed)
+            cur.execute("SELECT * FROM events")
+            assert cur.fetchall()[0]["msg"] == "a-event"
+        conn.rollback()
