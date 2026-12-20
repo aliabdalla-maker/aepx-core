@@ -193,34 +193,51 @@ def _stub_named_params(query: str) -> str:
     before any structural check ran.
 
     This only ever affects the copy of the text handed to the validator: the actual query text
-    executed against the database (with the real %(cursor)s placeholder) is unchanged, and the
-    parameter is still bound the normal parameterized way by psycopg, never interpolated into SQL
-    text -- so this substitution cannot itself change what SQL the database runs, *provided* the
-    query passes the cross-check below first.
+    executed against the database (with the real %(cursor)s placeholder, and any literal "%%" left
+    exactly as the operator wrote it) is unchanged, and the parameter is still bound the normal
+    parameterized way by psycopg, never interpolated into SQL text -- so this substitution cannot
+    itself change what SQL the database runs, *provided* the query passes the cross-check below
+    first.
 
     Before doing any substitution, this scans the raw query text with _PSYCOPG_PLACEHOLDER_RE --
     psycopg's own notion of a placeholder, not pglast's -- and rejects the query outright unless
-    every match is either "%%" (a literal percent sign, which psycopg collapses and this module
-    therefore ignores) or exactly "%(cursor)s" in a position _genuine_placeholder_spans() also
-    recognizes as a real, standalone token. This is required because poll_sql (app/transports.py)
-    only ever supplies {"cursor": ...} as bound parameters, so "cursor" is the only name that can
-    ever actually resolve; because psycopg mixes up positional (%s/%t/%b) and named placeholders by
-    raising rather than allowing it; because any OTHER unescaped '%' (a LIKE wildcard, a modulo
-    operator, a format() conversion) causes psycopg to raise a ProgrammingError at execute() time
-    even though pglast's real-grammar parse considers it perfectly ordinary SQL; and because a
-    "%(cursor)s"-shaped sequence sitting inside a string literal, comment, quoted identifier, or
-    dollar-quoted string is still matched and textually substituted by psycopg's raw-text regex at
-    execution time even though it is not a real placeholder at the SQL-structural level -- see the
-    comment above _PSYCOPG_PLACEHOLDER_RE for exactly what that does to the query. Failing the query
-    closed here, with a specific and actionable message, is far preferable to accepting a query that
-    the validator considers fine but that then fails (or silently misbehaves) only once the
-    integration actually polls.
+    every match is either "%%" (a literal percent sign) or exactly "%(cursor)s" in a position
+    _genuine_placeholder_spans() also recognizes as a real, standalone token. This is required
+    because poll_sql (app/transports.py) only ever supplies {"cursor": ...} as bound parameters, so
+    "cursor" is the only name that can ever actually resolve; because psycopg mixes up positional
+    (%s/%t/%b) and named placeholders by raising rather than allowing it; because any OTHER
+    unescaped '%' (a LIKE wildcard, a modulo operator, a format() conversion) causes psycopg to
+    raise a ProgrammingError at execute() time even though pglast's real-grammar parse considers it
+    perfectly ordinary SQL; and because a "%(cursor)s"-shaped sequence sitting inside a string
+    literal, comment, quoted identifier, or dollar-quoted string is still matched and textually
+    substituted by psycopg's raw-text regex at execution time even though it is not a real
+    placeholder at the SQL-structural level -- see the comment above _PSYCOPG_PLACEHOLDER_RE for
+    exactly what that does to the query. Failing the query closed here, with a specific and
+    actionable message, is far preferable to accepting a query that the validator considers fine
+    but that then fails (or silently misbehaves) only once the integration actually polls.
+
+    "%%" is itself also collapsed to a single literal "%" in the stubbed text handed to pglast,
+    exactly as psycopg collapses it (wherever it appears, including inside a string literal,
+    comment, or quoted identifier -- psycopg's regex has no concept of SQL context, so it collapses
+    "%%" everywhere, not just where an operator "meant" to escape a wildcard) in the actual text it
+    sends to PostgreSQL. An earlier version of this function recognized "%%" as safe but left it
+    uncollapsed in the stubbed text, which meant the parse tree this module validated was not
+    byte-for-byte what psycopg would actually execute: outside any quoted region, PostgreSQL's
+    lexer treats a run of operator characters as a single token, so "id %% 2" parses (structurally,
+    though not semantically -- "%%" is not a defined operator) differently from the "id % 2" (a
+    defined modulo expression) psycopg actually sends. Collapsing it here closes that gap -- after
+    this substitution (and the %(cursor)s -> 'x' substitution below), the text handed to pglast is
+    character-for-character identical to what psycopg will execute, except for the bound parameter
+    value itself, which is swapped in by the database driver through the extended query protocol
+    and is never part of the parsed SQL text to begin with.
     """
     genuine = _genuine_placeholder_spans(query)
     genuine_by_percent_index = {percent_idx: (open_idx, end_idx) for percent_idx, open_idx, end_idx in genuine}
+    replacements: list[tuple[int, int, str]] = []
     for m in _PSYCOPG_PLACEHOLDER_RE.finditer(query):
         text = m.group(0)
         if text == "%%":
+            replacements.append((m.start(), m.end(), "%"))
             continue
         name = m.group(1)
         percent_idx = m.start()
@@ -252,13 +269,16 @@ def _stub_named_params(query: str) -> str:
                     "time regardless, which corrupts the query actually sent to PostgreSQL; rewrite "
                     "the query so %(cursor)s only ever appears as a real parameter, and escape any "
                     "other literal '%' as '%%'")
+            _, end_idx = genuine_span
+            replacements.append((percent_idx, end_idx, "'x'"))
 
+    replacements.sort(key=lambda r: r[0])
     out: list[str] = []
     last = 0
-    for percent_idx, open_idx, end_idx in genuine:
-        out.append(query[last:percent_idx])
-        out.append("'x'")
-        last = end_idx
+    for start, end, repl in replacements:
+        out.append(query[last:start])
+        out.append(repl)
+        last = end
     out.append(query[last:])
     return "".join(out)
 
