@@ -2,6 +2,7 @@
 webhook (validation, dedup, attribution, incidents, audit)."""
 from __future__ import annotations
 
+import uuid
 from email.message import EmailMessage
 
 import grpc
@@ -64,11 +65,18 @@ def source_db():
     refuses to poll with a role that is not least-privilege. The tests below connect as
     aav_poll_ro, the same way a real integration would."""
     name = "aav_src_signals"
+    # A real password for aav_poll_ro, set at CREATE ROLE time and carried on ro_info below -- a
+    # server that enforces password authentication (CI's postgres:16 service) rejects a role that
+    # was never given a password of its own regardless of what is supplied, and ADMIN_DSN's own
+    # password (which ro_info would otherwise still carry, having been derived from it) only ever
+    # authenticates the admin role, never this one. Under local trust auth this is simply unused.
+    password = uuid.uuid4().hex
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name}")
         c.execute(f"CREATE DATABASE {name}")
         c.execute("DROP ROLE IF EXISTS aav_poll_ro")
-        c.execute("CREATE ROLE aav_poll_ro LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
+        c.execute("CREATE ROLE aav_poll_ro LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+                  f"NOBYPASSRLS PASSWORD '{password}'")
     info = psycopg.conninfo.conninfo_to_dict(ADMIN_DSN)
     info["dbname"] = name
     with psycopg.connect(**info, autocommit=True) as c:
@@ -78,7 +86,7 @@ def source_db():
         c.execute("GRANT CONNECT ON DATABASE %s TO aav_poll_ro" % name)
         c.execute("GRANT USAGE ON SCHEMA public TO aav_poll_ro")
         c.execute("GRANT SELECT ON fw_events TO aav_poll_ro")
-    ro_info = dict(info, user="aav_poll_ro")
+    ro_info = dict(info, user="aav_poll_ro", password=password)
     yield ro_info
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
@@ -96,7 +104,6 @@ def test_sql_pull_with_cursor(new_account, source_db):
         assert admin.put(f"/v1/integrations/{integ['id']}/secret",
                          json={"value": source_db["password"]}).status_code == 204
     from app.routers import integrations
-    import uuid
     r = transports.poll_integration(uuid.UUID(integ["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
     assert r == {**r, "ok": True, "received": 3, "ingested": 2, "rejected": 1}, r
     again = transports.poll_integration(uuid.UUID(integ["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
@@ -120,6 +127,9 @@ def multi_schema_source_db():
     instead of the operator's intended tenant_a, or (if the role were ever broadly granted) leak
     data across tenants through nothing more than an unqualified table name."""
     name = "aav_src_multi_schema"
+    # See source_db above: aav_poll_scoped needs its own real password, not ADMIN_DSN's, for a
+    # password-authenticated server (CI) to accept a connection as it at all.
+    password = uuid.uuid4().hex
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
         c.execute(f"CREATE DATABASE {name}")
@@ -138,12 +148,12 @@ def multi_schema_source_db():
                   "VALUES ('b-0001', 'port_scan', 'high', now())")
         c.execute("DROP ROLE IF EXISTS aav_poll_scoped")
         c.execute("CREATE ROLE aav_poll_scoped LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                  "NOREPLICATION NOBYPASSRLS")
+                  f"NOREPLICATION NOBYPASSRLS PASSWORD '{password}'")
         c.execute(f"GRANT CONNECT ON DATABASE {name} TO aav_poll_scoped")
         c.execute("GRANT USAGE ON SCHEMA tenant_a, tenant_b TO aav_poll_scoped")
         c.execute("GRANT SELECT ON tenant_a.events, tenant_b.events TO aav_poll_scoped")
         c.execute("ALTER ROLE aav_poll_scoped SET search_path TO tenant_b, tenant_a")
-    ro_info = dict(info, user="aav_poll_scoped")
+    ro_info = dict(info, user="aav_poll_scoped", password=password)
     yield ro_info
     with psycopg.connect(ADMIN_DSN, autocommit=True) as c:
         c.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
@@ -162,7 +172,9 @@ def test_sql_pull_allowed_schemas_pins_unqualified_table_resolution(new_account,
     query = "SELECT external_id, category, severity, observed_at FROM events WHERE external_id > %(cursor)s ORDER BY external_id"
     integ = _integration(admin, "firewall", "sql", endpoint=endpoint,
                          config={"query": query, "allowed_schemas": ["tenant_a"]})
-    import uuid
+    if db.get("password"):              # CI's database uses password auth: store it as the encrypted secret
+        assert admin.put(f"/v1/integrations/{integ['id']}/secret",
+                         json={"value": db["password"]}).status_code == 204
     r = transports.poll_integration(uuid.UUID(integ["id"]), uuid.UUID(admin.tenant_id), check_egress=False)
     # Exactly tenant_a's one row, never tenant_b's -- if pinning had failed open and the unqualified
     # "FROM events" had instead resolved against the role's own default search_path (tenant_b
@@ -212,7 +224,6 @@ def _mail(mid, body):
 
 
 def test_imap_phishing_mailbox(new_account, baseline_bundle, monkeypatch):
-    import uuid
     admin = new_account("imap")
     integ = _integration(admin, "email", "imap", endpoint="imaps://mail.corp.example:993",
                          config={"username": "phish@corp.example"})
