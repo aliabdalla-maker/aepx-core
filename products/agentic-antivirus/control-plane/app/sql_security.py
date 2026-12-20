@@ -81,7 +81,28 @@ UNSAFE_FUNCTIONS = frozenset({
     "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_ls_logdir", "pg_ls_waldir",
     "pg_ls_tmpdir", "pg_stat_file", "pg_read_server_files", "pg_write_server_files",
     "pg_execute_server_program",
-    "lo_import", "lo_export", "lo_read", "lo_write", "lo_creat", "lo_create", "lo_open", "lo_unlink",
+    # Large-object functions. Verified directly against a real PostgreSQL 16 instance's pg_proc
+    # (not assumed from memory) which of these actually exist: the server-side large-object
+    # read/write primitives are named loread/lowrite -- with NO underscore between "lo" and
+    # "read"/"write" -- not lo_read/lo_write. This module previously listed lo_read and lo_write,
+    # which are not real PostgreSQL function names and therefore never match anything, while the
+    # two functions that actually read and write arbitrary large-object content (loread, lowrite)
+    # were completely unblocked. Also added, confirmed present in the same pg_proc query: lo_get
+    # and lo_get(oid, offset, length) (read a whole large object, or a byte range of one, as
+    # bytea -- newer, higher-level equivalents of lo_open+loread that don't even need an open file
+    # descriptor), lo_put (the equivalent write), lo_from_bytea (create a large object directly
+    # from a bytea value), and the remaining large-object lifecycle functions (lo_close, lo_lseek,
+    # lo_lseek64, lo_tell, lo_tell64, lo_truncate, lo_truncate64) -- lo_truncate in particular is a
+    # destructive, in-place write against existing large-object content, not merely descriptor
+    # bookkeeping.
+    "lo_import", "lo_export", "loread", "lowrite", "lo_creat", "lo_create", "lo_open", "lo_close",
+    "lo_unlink", "lo_get", "lo_put", "lo_from_bytea", "lo_lseek", "lo_lseek64", "lo_tell",
+    "lo_tell64", "lo_truncate", "lo_truncate64",
+    # adminpack extension (confirmed available, though not installed by default, via this same
+    # PostgreSQL instance's pg_available_extensions): arbitrary server-side file write, rename and
+    # delete. Not reachable unless an operator has installed the extension, but blocking the call
+    # here costs nothing and removes any dependency on remembering to check whether it's installed.
+    "pg_file_write", "pg_file_rename", "pg_file_unlink",
     "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote",
     "dblink", "dblink_connect", "dblink_exec", "dblink_send_query", "dblink_connect_u",
     "set_config", "pg_logdir_ls",
@@ -408,7 +429,18 @@ def validate_read_only_query(query: str, *, allowed_schemas: tuple[str, ...] | f
 # allowed_schemas to this shape before interpolating it into "SET LOCAL search_path" means
 # pin_search_path() never has to handle (or reject) a schema name containing a quote, backslash, or
 # other character that would otherwise need careful escaping.
-_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+#
+# This pattern is matched with re.fullmatch(), never re.match(), and deliberately carries no ^/$
+# anchors of its own (they would be redundant with fullmatch() and, worse, actively misleading: in
+# Python, $ matches not only at the absolute end of a string but also immediately before a single
+# trailing newline, so a ^...$ pattern checked with .match() -- what this module used until this
+# fix -- would wrongly ACCEPT "public\n" as equal to "public". Confirmed empirically: with the old
+# ^...$ + .match() combination, _SAFE_IDENTIFIER_RE.match("public\n") is truthy; .fullmatch() on
+# the same anchor-free pattern correctly rejects it, since fullmatch requires the match to cover
+# the entire string with no exception for a trailing newline. A schema name a quoted identifier
+# would resolve as "public\n" is virtually never a real schema an operator intended -- fail closed
+# instead of silently accepting it.
+_SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 
 
 def normalize_allowed_schemas(allowed_schemas: object) -> tuple[str, ...] | None:
@@ -465,7 +497,7 @@ def normalize_allowed_schemas(allowed_schemas: object) -> tuple[str, ...] | None
             raise SqlSecurityError(
                 f"config.allowed_schemas entries must be strings, got {item!r} "
                 f"({type(item).__name__})")
-        if not _SAFE_IDENTIFIER_RE.match(item):
+        if not _SAFE_IDENTIFIER_RE.fullmatch(item):
             raise SqlSecurityError(
                 f"config.allowed_schemas contains an invalid schema name: {item!r}")
         if item in ALWAYS_BLOCKED_SCHEMAS:
@@ -521,7 +553,7 @@ def pin_search_path(cur, allowed_schemas: tuple[str, ...] | frozenset[str] | Non
     if allowed_schemas is None:
         return
     for schema in allowed_schemas:
-        if not isinstance(schema, str) or not _SAFE_IDENTIFIER_RE.match(schema):
+        if not isinstance(schema, str) or not _SAFE_IDENTIFIER_RE.fullmatch(schema):
             raise SqlSecurityError(
                 f"config.allowed_schemas contains an invalid schema name: {schema!r}")
     search_path = ", ".join(f'"{schema}"' for schema in allowed_schemas)
