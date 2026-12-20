@@ -297,7 +297,34 @@ def test_accepts_a_doubled_percent_sign_as_an_escaped_literal():
     # least validate as ordinary SQL, with the genuine %(cursor)s alongside it still recognized.
     query = "SELECT * FROM alerts WHERE msg LIKE 'A%%' AND external_id > %(cursor)s"
     sql_security.validate_read_only_query(query)
-    assert sql_security._stub_named_params(query) == "SELECT * FROM alerts WHERE msg LIKE 'A%%' AND external_id > 'x'"
+    # _stub_named_params must collapse '%%' to a single '%' here too, exactly as psycopg does in
+    # the text it actually sends to PostgreSQL -- see test_stub_named_params_collapses_doubled_percent_
+    # signs_to_match_what_psycopg_actually_sends below for why leaving it uncollapsed would mean the
+    # text this module validates is not byte-for-byte what psycopg executes.
+    assert sql_security._stub_named_params(query) == "SELECT * FROM alerts WHERE msg LIKE 'A%' AND external_id > 'x'"
+
+
+def test_stub_named_params_collapses_doubled_percent_signs_to_match_what_psycopg_actually_sends():
+    """psycopg's placeholder regex has no concept of SQL context: it collapses every '%%' it finds
+    in the raw query text to a single literal '%', wherever that text appears -- inside a string
+    literal, inside a comment, inside a quoted identifier, or in bare, unquoted SQL. If this
+    module's stub left '%%' uncollapsed, the text it hands to pglast for structural validation would
+    not be byte-for-byte identical to what psycopg actually executes: outside any quoted region,
+    PostgreSQL's lexer treats a run of operator characters as one token, so unquoted "id %% 2" would
+    parse as a (structurally valid, semantically undefined) "%%" operator expression, not as the
+    "id % 2" modulo expression psycopg actually sends. Confirm the collapse happens everywhere the
+    doubled sign appears, not merely inside a string literal."""
+    stubbed = sql_security._stub_named_params(
+        "SELECT * FROM alerts WHERE msg LIKE 'A%%B' -- a comment with %% too\n"
+        "AND external_id::int %% 5 = %(cursor)s")
+    assert stubbed == (
+        "SELECT * FROM alerts WHERE msg LIKE 'A%B' -- a comment with % too\n"
+        "AND external_id::int % 5 = 'x'")
+    # And the collapsed text is exactly what a real PostgreSQL grammar parse accepts as one
+    # ordinary, safe SELECT -- not merely a string this module's own regex happens to produce.
+    sql_security.validate_read_only_query(
+        "SELECT * FROM alerts WHERE msg LIKE 'A%%B' -- a comment with %% too\n"
+        "AND external_id::int %% 5 = %(cursor)s")
 
 
 # ----------------------------------------------------------------------------- assert_safe_role
