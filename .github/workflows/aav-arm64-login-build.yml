@@ -1,0 +1,53 @@
+name: AAV native ARM64 login build
+on:
+  push:
+    branches: [ci/aav-arm64-d5e7b1ec]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [control-plane, web]
+    env:
+      SOURCE: d5e7b1ec32276611695914e1ef4e2506dcb9957c
+      COMPONENT: ${{ matrix.component }}
+    steps:
+      - name: Verify public login source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          git init -q src
+          git -C src fetch --depth=1 https://github.com/aliabdalla-maker/aepx-core.git "$SOURCE"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$SOURCE"
+          test "$(git -C src rev-parse 'HEAD^{tree}')" = 312494151b38c8b2ce0618d0af80eb56fd15468d
+          cd src/products/agentic-antivirus
+          node --test web/scripts/google-return-check.mjs
+      - name: Resolve ARM64 manifests and build without publishing
+        working-directory: src/products/agentic-antivirus
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/pinned.Dockerfile"
+          cp "$COMPONENT/Dockerfile" "$file"
+          while read -r base; do
+            digest=$(docker buildx imagetools inspect --raw "$base" | jq -er '[.manifests[] | select(.platform.os=="linux" and .platform.architecture=="arm64")] | if length==1 then .[0].digest else error("ambiguous ARM64 base") end')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$base@$digest"
+            sed -i "s|^FROM $base|FROM $base@$digest|" "$file"
+          done < <(awk '/^FROM /{print $2}' "$COMPONENT/Dockerfile")
+          awk '/^FROM /{n++; if ($2 !~ /@sha256:[a-f0-9]{64}$/) exit 1} END{if (!n) exit 1}' "$file"
+          image="aav-$COMPONENT:$SOURCE"
+          docker buildx build --platform linux/arm64 --load --label "org.opencontainers.image.revision=$SOURCE" -t "$image" -f "$file" .
+          test "$(docker image inspect "$image" --format '{{.Architecture}}')" = arm64
+          docker image inspect "$image" --format '{{.Id}} {{.Architecture}}'
+          if [[ "$COMPONENT" == web ]]; then
+            docker run --rm --network none --entrypoint sh "$image" -ec 'test -s /usr/share/nginx/html/login/index.html && command -v wget'
+          else
+            docker run --rm --network none --entrypoint python "$image" -c 'from app.config import public_base_url_problem as check; assert check("https://api.softwareequality.com"); assert not check("https://api.softwareequality.com/apps/agentic-antivirus")'
+          fi
