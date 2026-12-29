@@ -25,6 +25,10 @@ def test_a_reachable_base_url_is_accepted(url):
 
 
 @pytest.mark.parametrize("url", [
+    "https://api.softwareequality.com",
+    "https://api.softwareequality.com.",
+    "https://aav.softwareequality.com/apps/agentic-antivirus",
+    "https://api.softwareequality.com/apps/agentic-antivirus;other",
     "https://api.softwareequality.com:8080",
     "https://api.softwareequality.com:8080/apps/agentic-antivirus",
     "http://api.softwareequality.com/apps/agentic-antivirus",
