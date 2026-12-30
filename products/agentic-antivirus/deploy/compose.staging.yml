@@ -26,6 +26,11 @@ services:
       AAV_LLM_MONTHLY_CAP_USD: "0"
       AAV_PLAY_SERVICE_ACCOUNT_FILE: ""
   web:
+    # Loopback staging serves the console at / and proxies /api/ directly to AAV.
+    build:
+      args:
+        NEXT_PUBLIC_BASE_PATH: ""
+        NEXT_PUBLIC_API_BASE: /api
     mem_limit: 64m
     cpus: "0.1"
     ports: !override ["127.0.0.1:18481:8080"]
