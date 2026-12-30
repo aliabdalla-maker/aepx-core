@@ -5,7 +5,7 @@ import { useI18n } from "../lib/i18n";
 
 type Providers = { google: { client_id: string } | null };
 type GsiWindow = Window & { google?: { accounts: { id: {
-  initialize(o: { client_id: string; login_uri?: string; ux_mode?: string;
+  initialize(o: { client_id: string; login_uri?: string; ux_mode?: string; nonce?: string;
     callback?: (r: { credential: string }) => void; use_fedcm_for_prompt?: boolean }): void;
   renderButton(el: HTMLElement, o: Record<string, unknown>): void; } } } };
 
@@ -37,9 +37,13 @@ export function GoogleSignIn({ text = "continue_with" }: { organisation?: string
       try {
         const p = await api<Providers>("/v1/auth/providers");
         if (!p.google || !live) return;
+        // The server stores only a hash and sets a short-lived HttpOnly cookie scoped to
+        // the exact callback path. Google includes this nonce in the signed ID token.
+        const n = await api<{ nonce: string }>("/v1/auth/oidc/nonce");
+        if (!n.nonce || !live) return;
         await loadGsi();
         const g = (window as GsiWindow).google!.accounts.id;
-        g.initialize({ client_id: p.google.client_id, ux_mode: "redirect",
+        g.initialize({ client_id: p.google.client_id, nonce: n.nonce, ux_mode: "redirect",
           login_uri: `${apiUrl()}/v1/auth/oidc/callback`, use_fedcm_for_prompt: true });
         if (box.current && live) {
           g.renderButton(box.current, { type: "standard", theme: "outline", size: "large", text, shape: "pill",

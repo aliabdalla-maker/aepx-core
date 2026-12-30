@@ -115,12 +115,19 @@ export function isIdentityCompromised(): boolean {
  * URL, which would otherwise silently hand the AAV bearer token to whatever that URL pointed at. */
 function resolvedApiUrl(path: string, qs: string): URL {
   const origin = typeof location === "undefined" ? "https://localhost" : location.origin;
+  if (typeof location !== "undefined") {
+    const host = new URL(origin).hostname.replace(/\.+$/, "");
+    if ((host === "api.softwareequality.com" && API_BASE !== "/apps/agentic-antivirus/api") ||
+        (host === "aav.softwareequality.com" && API_BASE !== "/api")) {
+      throw new AppIdentityError("API base does not match this AAV host");
+    }
+  }
   const url = new URL(`${API_BASE}${path}${qs}`, origin);
   if (typeof location !== "undefined" && url.origin !== location.origin) {
     throw new AppIdentityError(`refusing to call a cross-origin API destination (${url.origin})`);
   }
   const expectedPrefix = new URL(API_BASE, origin).pathname;
-  if (!url.pathname.startsWith(expectedPrefix)) {
+  if (!url.pathname.startsWith(expectedPrefix + "/")) {
     throw new AppIdentityError(
       `refusing to call an API path ("${url.pathname}") outside the configured API_BASE ("${expectedPrefix}")`);
   }
