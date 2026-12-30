@@ -622,9 +622,9 @@ def test_assistant_quarantine_needs_exactly_one_device(incident):
 @pytest.mark.parametrize("use_model", [False, True])
 def test_mobile_advice_never_dispatches_even_with_admin_permissions(incident, use_model):
     admin, _, dev, _ = incident
-    llm.configure(api_key="test-key" if use_model else "", ollama_url="")
+    llm.configure(api_key="", ollama_url="http://ollama:11434" if use_model else "", ollama_model="test")
     if use_model:
-        llm.set_transport("anthropic", anthropic_reply({
+        llm.set_transport("ollama", ollama_reply({
             "answer": "Review device health", "citations": [{}, "unknown"],
             "action": {"action_type": "run_scan", "targets": [dev["device_id"]],
                        "params": {}, "reason": "untrusted request"},
@@ -637,13 +637,14 @@ def test_mobile_advice_never_dispatches_even_with_admin_permissions(incident, us
         assert out["advice_only"] is True and out["action"] is None
         assert out["citations"] == []
         if use_model:
-            assert out["engine"].startswith("llm:")
+            assert out["engine"] == "llm:ollama:test"
+            assert out["answer"] == "Review device health"
         else:
             assert out["engine"] == "rules"
         assert not any(a["action_type"] == "run_scan" for a in admin.get("/v1/actions?status=approved").json())
     finally:
         llm.configure()
-        llm.set_transport("anthropic", None)
+        llm.set_transport("ollama", None)
 
 
 def test_mobile_inspect_scans_without_invoking_model(incident, monkeypatch):
