@@ -217,6 +217,8 @@ export async function api<T = any>(path: string, opts: Opts = {}, fetcher: typeo
 
 export function describeError(e: unknown): string {
   if (e instanceof ApiError) {
+    if (e.status === 401 && e.detail === "invalid credentials")
+      return "Sign-in failed. Check your email and password or use Forgot password.";
     if (e.status === 401) return "Your session has ended. Sign in again.";
     if (e.status === 402) return "Your trial has ended. Subscribe to keep using the console.";
     if (e.status === 403 && e.detail === "email not verified")
