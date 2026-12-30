@@ -31,7 +31,7 @@
   "build": {
     "appId": "com.softwareequality.aepx",
     "productName": "AEP-X Agentic IDE",
-    "copyright": "Copyright \u00a9 Equality Software Ltd",
+    "copyright": "Copyright © Equality Software Ltd",
     "artifactName": "AEP-X-IDE-${version}-${os}-${arch}.${ext}",
     "files": [
       "main.cjs",
@@ -128,8 +128,11 @@
     }
   },
   "overrides": {
-    "tar": "^8.1.3",
+    "tar": "8.2.3",
     "glob": "^15.0.0",
-    "minimatch": "^11.0.10"
+    "minimatch": "11.0.31",
+    "app-builder-lib": {
+      "semver": "7.8.6"
+    }
   }
 }
