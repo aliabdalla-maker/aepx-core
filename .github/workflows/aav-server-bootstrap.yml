@@ -55,12 +55,43 @@ jobs:
           printf 'Host: %s\n' "$(hostname)"
           printf 'Checkout: '
           git -C /opt/aepx-core rev-parse --verify HEAD
+          if [[ "$1" == check ]]; then
+            # Test access in the actual SSH session before switching to root.
+            printf 'SSH uid=%s\n' "$(id -u)"
+            if [[ -d /etc/aav && ! -L /etc/aav ]]; then
+              for file in aav.env aav-staging.env backup.pass; do
+                path=/etc/aav/$file
+                access=no
+                if [[ ! -L "$path" && -f "$path" && -r "$path" ]]; then access=yes; fi
+                printf 'SSH readable %s=%s\n' "$file" "$access"
+              done
+            fi
+            if [[ -d /var/lib/aav/evidence && -w /var/lib/aav/evidence && -x /var/lib/aav/evidence ]]; then
+              echo 'SSH evidence write access=yes'
+            else
+              echo 'SSH evidence write access=no'
+            fi
+          fi
           sudo -n bash -s -- "$1" <<'ROOT'
           set -euo pipefail
           umask 077
           mode=$1
           cfg=/etc/aav
           evidence=/var/lib/aav/evidence
+          if [[ "$mode" == check ]]; then
+            # Numeric metadata only. Never read contents or follow a config directory symlink.
+            report_metadata() {
+              stat -c '%n uid=%u gid=%g mode=%a links=%h type=%F' -- "$1" 2>/dev/null ||
+                printf 'Metadata unavailable for %s\n' "$1"
+            }
+            report_metadata "$cfg"
+            report_metadata "$evidence"
+            if [[ ! -L "$cfg" && -d "$cfg" ]]; then
+              for file in aav.env aav-staging.env backup.pass signing_key.pem staging_signing_key.pem; do
+                report_metadata "$cfg/$file"
+              done
+            fi
+          fi
           incomplete=0
           fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
           missing() { printf 'Missing: %s\n' "$1"; incomplete=1; }
