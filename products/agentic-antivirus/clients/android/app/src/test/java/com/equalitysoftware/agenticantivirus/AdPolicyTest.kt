@@ -16,23 +16,39 @@ import java.io.File
 class AdPolicyTest {
     private val shipped = File("../../../monetization/ads-config.json").readText()
 
-    @Test fun shippedConfigHasBothAppsAndAllFourteenUnitsAndServesNothingInReleaseUntilEnabled() {
+    @Test fun shippedConfigContainsOnlyAavAndEightExplicitUnits() {
         val cfg = AdsConfigParser.parse(shipped)
-        assertEquals(listOf("ca-app-pub-2980680946304710~7542745688", "ca-app-pub-2980680946304710~2617421798"), cfg.appIds)
-        assertEquals(14, cfg.units.size)
-        val release = AdUnitRegistry(cfg, debug = false)
-        Placement.entries.forEach { assertNull(release.unitFor(it)) }
-    }
-
-    @Test fun configuredUnitsServeTheirPlacementOnceEnabledAndDebugUsesTestIds() {
-        val enabledJson = shipped.replace("\"enabled\": false,\n    \"apps\"", "\"enabled\": true,\n    \"apps\"")
-        val cfg = AdsConfigParser.parse(enabledJson)
+        assertEquals(listOf("ca-app-pub-2980680946304710~7542745688"), cfg.appIds)
+        assertEquals(8, cfg.units.size)
+        assertEquals(true, cfg.enabled)
+        val expected = mapOf(
+            Placement.DASHBOARD_BANNER to "5875934086",
+            Placement.DEVICE_LIST_BANNER to "9623607407",
+            Placement.INCIDENT_LIST_BANNER to "6501126754",
+            Placement.SETTINGS_BANNER to "8281112280",
+            Placement.HELP_BANNER to "6309555064",
+            Placement.SESSION_END_INTERSTITIAL to "1715703938",
+            Placement.LIST_NATIVE to "2370310050",
+            Placement.APP_OPEN to "9211050578"
+        )
         val release = AdUnitRegistry(cfg, debug = false)
         val debugReg = AdUnitRegistry(cfg, debug = true)
-        assertEquals("ca-app-pub-2980680946304710/5875934086", release.unitFor(Placement.DASHBOARD_BANNER))
-        assertEquals(TestUnits.forFormat(AdFormat.BANNER), debugReg.unitFor(Placement.DASHBOARD_BANNER))
-        assertEquals("ca-app-pub-2980680946304710/1715703938", release.unitFor(Placement.SESSION_END_INTERSTITIAL))
-        assertEquals(TestUnits.forFormat(AdFormat.INTERSTITIAL), debugReg.unitFor(Placement.SESSION_END_INTERSTITIAL))
+        Placement.entries.forEach {
+            assertEquals("ca-app-pub-2980680946304710/" + expected.getValue(it), release.unitFor(it))
+            assertEquals(TestUnits.forFormat(it.format), debugReg.unitFor(it))
+        }
+    }
+
+    @Test fun disabledMissingOrDisallowedConfigNeverServesReleaseAds() {
+        val cfg = AdsConfigParser.parse(shipped)
+        val disabled = AdUnitRegistry(cfg.copy(enabled = false), debug = false)
+        val missing = AdUnitRegistry(null, debug = false)
+        val disallowed = AdUnitRegistry(cfg.copy(allowed = emptySet()), debug = false)
+        Placement.entries.forEach {
+            assertNull(disabled.unitFor(it))
+            assertNull(missing.unitFor(it))
+            assertNull(disallowed.unitFor(it))
+        }
     }
 
     @Test fun wrongPublisherOrFormatFailsClosed() {
