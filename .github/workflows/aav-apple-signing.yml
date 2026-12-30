@@ -1,0 +1,175 @@
+name: AAV Apple release candidates
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed full master SHA
+        required: true
+        type: string
+      platform:
+        description: Signed artifact only (no publishing)
+        required: true
+        type: choice
+        options: [ios, macos]
+permissions:
+  contents: read
+concurrency:
+  group: aav-apple-signing
+  cancel-in-progress: false
+env:
+  TEAM: N27RZ948MY
+  BUNDLE: com.equalitysoftware.agenticantivirus
+  P: products/agentic-antivirus
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/master' && github.ref_type == 'branch' && inputs.revision == github.sha
+    environment: aav-apple-signing
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Confirm reviewed revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: inputs.platform == 'macos'
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: inputs.platform == 'macos'
+        with:
+          python-version: '3.12'
+      - name: Prepare native Apple Silicon client without credentials
+        if: inputs.platform == 'macos'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          python -m pip install -r "$P/agent/requirements.txt" pyinstaller
+          python "$P/agent/packaging/build.py" "$RUNNER_TEMP/agent"
+          cd "$P/clients/desktop"
+          mkdir -p agent-bin/arm64
+          cp "$RUNNER_TEMP/agent/aav-agent-macos-arm64" agent-bin/arm64/aav-agent
+          agent-bin/arm64/aav-agent --help >/dev/null
+          npm ci
+          npm test
+      - name: Sign macOS application and request notarization
+        if: inputs.platform == 'macos'
+        env:
+          CSC_LINK: ${{ secrets.AAV_MAC_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.AAV_MAC_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.AAV_NOTARY_APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.AAV_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: N27RZ948MY
+          AAV_CHANNEL: beta
+        run: |
+          set -euo pipefail
+          : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_APP_SPECIFIC_PASSWORD:?}"
+          cd "$P/clients/desktop"
+          ./node_modules/.bin/electron-builder --mac dir --arm64 --publish never \
+            -c.forceCodeSigning=true -c.mac.hardenedRuntime=true -c.mac.notarize=true \
+            -c.mac.entitlements=build/entitlements.mac.plist -c.mac.entitlementsInherit=build/entitlements.mac.plist
+      - name: Verify Developer ID, ticket and Gatekeeper before packaging
+        if: inputs.platform == 'macos'
+        run: |
+          set -euo pipefail
+          app="$P/clients/desktop/dist/mac-arm64/Agentic Antivirus.app"
+          codesign --verify --deep --strict "$app"
+          meta=$(codesign -dv --verbose=4 "$app" 2>&1)
+          grep -Fx "TeamIdentifier=$TEAM" <<< "$meta"
+          grep -Fx "Identifier=$BUNDLE" <<< "$meta"
+          grep '^Authority=Developer ID Application:' <<< "$meta"
+          test -x "$app/Contents/Resources/agent/aav-agent"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose "$app"
+          mkdir release
+          ditto -c -k --keepParent "$app" release/AAV-arm64.zip
+      - name: Resolve iOS dependencies before importing the signing key
+        if: inputs.platform == 'ios'
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          cd "$P/clients/ios"
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project AgenticAntivirus.xcodeproj -scheme AgenticAntivirus
+      - name: Install temporary Apple Distribution identity and matching App Store profile
+        if: inputs.platform == 'ios'
+        env:
+          P12: ${{ secrets.AAV_IOS_P12_BASE64 }}
+          PASSWORD: ${{ secrets.AAV_IOS_P12_PASSWORD }}
+          PROFILE: ${{ secrets.AAV_IOS_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${P12:?}" "${PASSWORD:?}" "${PROFILE:?}"
+          cd "$RUNNER_TEMP"
+          trap 'rm -f identity.p12 app.mobileprovision profile.plist' EXIT
+          printf %s "$P12" | base64 -D >identity.p12
+          printf %s "$PROFILE" | base64 -D >app.mobileprovision
+          security cms -D -i app.mobileprovision >profile.plist
+          uuid=$(plutil -extract UUID raw profile.plist)
+          [[ "$uuid" =~ ^[A-Fa-f0-9-]{36}$ ]]
+          test "$(plutil -extract Entitlements.application-identifier raw profile.plist)" = "$TEAM.$BUNDLE"
+          test "$(plutil -extract Entitlements.get-task-allow raw profile.plist)" = false
+          if plutil -extract ProvisionedDevices xml1 -o - profile.plist >/dev/null 2>&1; then exit 1; fi
+          dest="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          mkdir -p "$dest"
+          cp app.mobileprovision "$dest/$uuid.mobileprovision"
+          echo "PROFILE_UUID=$uuid" >> "$GITHUB_ENV"
+          kc="$RUNNER_TEMP/aav.keychain-db"
+          pass=$(openssl rand -hex 32)
+          security create-keychain -p "$pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$pass" "$kc"
+          security import identity.p12 -k "$kc" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc"
+          security find-identity -v -p codesigning "$kc" | grep 'Apple Distribution: .* (N27RZ948MY)'
+      - name: Archive and export iOS locally
+        if: inputs.platform == 'ios'
+        env:
+          ADS_ID: ${{ vars.AAV_IOS_ADMOB_APP_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$ADS_ID" =~ ^ca-app-pub-[0-9]{16}~[0-9]{10}$ && "$ADS_ID" != ca-app-pub-3940256099942544~* ]]
+          cd "$P/clients/ios"
+          archive="$RUNNER_TEMP/AAV.xcarchive"
+          xcodebuild -project AgenticAntivirus.xcodeproj -scheme AgenticAntivirus -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$archive" -disableAutomaticPackageResolution \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            AAV_ADMOB_APP_ID="$ADS_ID" archive
+          python3 - <<'PY'
+          import os, plistlib
+          with open("export.plist","wb") as out:
+              plistlib.dump(dict(method="app-store-connect", destination="export", signingStyle="manual",
+                  teamID=os.environ["TEAM"], manageAppVersionAndBuildNumber=False,
+                  provisioningProfiles={os.environ["BUNDLE"]: os.environ["PROFILE_UUID"]}), out)
+          PY
+          xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist export.plist -exportPath "$RUNNER_TEMP/export"
+          mkdir "$GITHUB_WORKSPACE/release"
+          cp "$RUNNER_TEMP"/export/*.ipa "$GITHUB_WORKSPACE/release/AAV.ipa"
+          ditto -x -k "$GITHUB_WORKSPACE/release/AAV.ipa" "$RUNNER_TEMP/verify"
+          app=("$RUNNER_TEMP"/verify/Payload/*.app)
+          codesign --verify --deep --strict "${app[0]}"
+          meta=$(codesign -dv --verbose=4 "${app[0]}" 2>&1)
+          grep -Fx "TeamIdentifier=$TEAM" <<< "$meta"
+          grep -Fx "Identifier=$BUNDLE" <<< "$meta"
+          grep '^Authority=Apple Distribution:' <<< "$meta"
+      - name: Remove iOS signing material
+        if: always() && inputs.platform == 'ios'
+        run: |
+          if [[ -n "${PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          fi
+          if [[ -f "$RUNNER_TEMP/aav.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/aav.keychain-db"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: aav-${{ inputs.platform }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 3
