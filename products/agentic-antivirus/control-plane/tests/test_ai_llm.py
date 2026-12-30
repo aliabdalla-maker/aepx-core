@@ -617,3 +617,59 @@ def test_assistant_quarantine_needs_exactly_one_device(incident):
     # the same "needs_target" guard the handler falls back to for a multi-device request.
     out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file"}).json()
     assert out["action"]["status"] == "needs_target"
+
+
+@pytest.mark.parametrize("use_model", [False, True])
+def test_mobile_advice_never_dispatches_even_with_admin_permissions(incident, use_model):
+    admin, _, dev, _ = incident
+    llm.configure(api_key="", ollama_url="http://ollama:11434" if use_model else "", ollama_model="test")
+    if use_model:
+        llm.set_transport("ollama", ollama_reply({
+            "answer": "Review device health", "citations": [{}, "unknown"],
+            "action": {"action_type": "run_scan", "targets": [dev["device_id"]],
+                       "params": {}, "reason": "untrusted request"},
+        }))
+    try:
+        response = admin.post("/v1/assistant/advice",
+                              json={"question": "please run a quick scan on ai-ws-1"})
+        assert response.status_code == 200
+        out = response.json()
+        assert out["advice_only"] is True and out["action"] is None
+        assert out["citations"] == []
+        if use_model:
+            assert out["engine"] == "llm:ollama:test"
+            assert out["answer"] == "Review device health"
+        else:
+            assert out["engine"] == "rules"
+        assert not any(a["action_type"] == "run_scan" for a in admin.get("/v1/actions?status=approved").json())
+    finally:
+        llm.configure()
+        llm.set_transport("ollama", None)
+
+
+def test_mobile_inspect_scans_without_invoking_model(incident, monkeypatch):
+    from conftest import eicar
+    from app import detections
+    from app.routers import ai
+    import hashlib
+
+    admin = incident[0]
+    monkeypatch.setattr(llm, "complete", lambda *a, **kw: pytest.fail("no model for mobile scans"))
+
+    def scan(data):
+        return admin.client.post("/v1/assistant/inspect-file", content=data,
+                                 headers={**admin.h, "Content-Type": "application/octet-stream"})
+
+    for data, verdict in ((b"example", "no_match"), (eicar(), "malicious")):
+        response = scan(data)
+        assert response.status_code == 200
+        assert response.json()["sha256"] == hashlib.sha256(data).hexdigest()
+        assert response.json()["verdict"] == verdict
+    assert scan(b"").status_code == 422
+    monkeypatch.setattr(ai, "MAX_ATTACHMENT_BYTES", 2)
+    assert scan(b"abc").status_code == 413
+    monkeypatch.setattr(detections, "current_engine", lambda: None)
+    assert scan(b"a").status_code == 503
+    report, excerpts, images = ai.inspect_attachments([("a.txt", b"private text"), ("b.png", PNG)])
+    assert report[0]["verdict"] == "not_scanned"
+    assert not excerpts and not images
