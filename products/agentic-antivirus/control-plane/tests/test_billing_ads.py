@@ -95,24 +95,38 @@ def test_agent_honours_signed_entitlement(org, admin_sql, client, tmp_path, base
     d = next(x for x in admin_sql("SELECT protection_status FROM aav.devices WHERE hostname = 'lic-host'"))
     assert d["protection_status"] == "disabled"
 
-def test_all_supplied_admob_ids_configured_and_fail_closed(client):
-    cfg = client.get("/v1/ads/config").json()
+def test_aav_admob_ids_configured_and_fail_closed(client):
+    response = client.get("/v1/ads/config")
+    assert response.status_code == 200
+    cfg = response.json()
     assert cfg["publisher_id"] == "pub-2980680946304710"
     assert cfg["adsense"]["client"] == "ca-pub-2980680946304710"
-    apps = {a["app_id"]: [u["id"] for u in a["units"]] for a in cfg["admob"]["apps"]}
-    # Agentic Antivirus Android app (live AdMob app id, updated with real placements).
-    assert apps["ca-app-pub-2980680946304710~7542745688"] == [f"ca-app-pub-2980680946304710/{n}" for n in (
-        "5875934086", "9623607407", "6501126754", "8281112280", "6309555064",
-        "1715703938", "2370310050", "9211050578")]
-    # AEP-X companion app id: still shared/misassigned in the AdMob console, so units stay unformatted/unplaced.
-    assert apps["ca-app-pub-2980680946304710~2617421798"] == [f"ca-app-pub-2980680946304710/{n}" for n in (
-        "1032845563", "2172884450", "3668921616", "5953999752", "6184281650", "6514576804")]
-    assert cfg["admob"]["enabled"] is False and cfg["adsense"]["enabled"] is False
-    live_app = next(a for a in cfg["admob"]["apps"] if a["app_id"] == "ca-app-pub-2980680946304710~7542745688")
-    assert all(u["format"] is not None and u["placement"] is not None for u in live_app["units"])
-    unassigned_app = next(a for a in cfg["admob"]["apps"] if a["app_id"] == "ca-app-pub-2980680946304710~2617421798")
-    assert all(u["format"] is None and u["placement"] is None for u in unassigned_app["units"])
+    assert cfg["adsense"]["enabled"] is False
+    assert cfg["admob"]["enabled"] is True
+    apps = cfg["admob"]["apps"]
+    assert len(apps) == 1
+    app = apps[0]
+    assert app["app_id"] == "ca-app-pub-2980680946304710~7542745688"
+    expected = [
+        ("5875934086", "banner", "dashboard_banner"),
+        ("9623607407", "banner", "device_list_banner"),
+        ("6501126754", "banner", "incident_list_banner"),
+        ("8281112280", "banner", "settings_banner"),
+        ("6309555064", "banner", "help_banner"),
+        ("1715703938", "interstitial", "session_end_interstitial"),
+        ("2370310050", "native", "list_native"),
+        ("9211050578", "app_open", "app_open"),
+    ]
+    assert [(u["id"], u["format"], u["placement"]) for u in app["units"]] == [
+        (f"ca-app-pub-2980680946304710/{n}", fmt, placement)
+        for n, fmt, placement in expected
+    ]
     assert cfg["ad_rate"] == {"trial": 1.0, "expired": 1.0, "paid": 0.05}
+    from app.licensing import AdGate
+    for placement in ("approval_screens", "containment_screens", "threat_warning_dialogs",
+                      "quarantine_review", "login", "payment_screens", "audit_views"):
+        assert not AdGate(1.0).should_show(placement)
+
 
 def test_app_ads_txt_matches_publisher():
     txt = (PRODUCT / "monetization" / "app-ads.txt").read_text()
