@@ -78,6 +78,10 @@ for _ in $(seq 1 "${AAV_READY_TRIES:-60}"); do ready && break; sleep "${AAV_READ
 $DC exec -T control-plane python -m app.admin publish-baseline >/dev/null 2>&1 || true
 
 if smoke; then
+  # Manual staging must verify its synthetic fixture before recording a promotable SHA.
+  if [[ "$TARGET" == staging && "${AAV_VERIFY_DEMO:-0}" == 1 ]]; then
+    "$TOOLS/staging-seed.sh"
+  fi
   echo "$SHA" > "$MARK"
   [ "$TARGET" = staging ] && { grep -qx "$SHA" .staged-shas 2>/dev/null || echo "$SHA" >> .staged-shas; }
   $DC exec -T web wget -qO- http://127.0.0.1:8080/api/health; echo
