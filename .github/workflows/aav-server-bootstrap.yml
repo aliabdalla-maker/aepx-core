@@ -71,6 +71,64 @@ jobs:
             else
               echo 'SSH evidence write access=no'
             fi
+          # Advisory evidence only, under the SSH account. Never print response bodies or credentials.
+          python3 -I - <<'PY'
+          import datetime
+          import json
+          import pathlib
+          import re
+          import urllib.request
+
+          root = pathlib.Path("/opt/aepx-core/products/agentic-antivirus/deploy")
+          evidence = pathlib.Path("/var/lib/aav/evidence")
+          def marker(name):
+              try:
+                  value = (root / name).read_text().strip()
+                  return value if re.fullmatch("[0-9a-f]{40}", value) else ""
+              except (OSError, UnicodeError):
+                  return ""
+
+          staged = marker(".last-verified-sha-staging")
+          print("Staging marker", staged or "unavailable")
+          print("Production rollback marker", marker(".last-verified-sha") or "unavailable")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          for endpoint in ("health", "ready", "v1/auth/providers"):
+              try:
+                  with client.open("http://127.0.0.1:18481/api/" + endpoint, timeout=6) as response:
+                      data = json.loads(response.read(65536))
+                  if endpoint == "health":
+                      ok = bool(staged) and data.get("environment") == "staging" and data.get("build") == staged[:12]
+                  elif endpoint == "ready":
+                      ok = data.get("ready") is True
+                  else:
+                      ok = bool((data.get("google") or {}).get("client_id"))
+                  print("Staging", endpoint, "OK" if ok else "CHECK FAILED")
+              except Exception as exc:
+                  print("Staging", endpoint, "unavailable", type(exc).__name__)
+
+          for label, folder, pattern in (
+              ("Production backup", pathlib.Path("/var/backups/aav"), "aav-*.dump.enc"),
+              ("Restore rehearsal", evidence, "restore-*.json"),
+              ("Staging rollback rehearsal", evidence, "rollback-staging-*.json"),
+          ):
+              try:
+                  latest = max((p for p in folder.glob(pattern) if not p.is_symlink() and p.is_file()),
+                               key=lambda p: p.stat().st_mtime)
+                  date = datetime.datetime.fromtimestamp(latest.stat().st_mtime, datetime.timezone.utc)
+                  if latest.suffix == ".enc":
+                      result = "nonempty with checksum file" if latest.stat().st_size and pathlib.Path(str(latest)+".sha256").is_file() else "incomplete"
+                  else:
+                      result = "recorded pass" if json.loads(latest.open("rb").read(65536)).get("passed") is True else "no recorded pass"
+                  print(label, date.isoformat(), result)
+              except Exception as exc:
+                  print(label, "unavailable", type(exc).__name__)
+          print("Evidence report only. Bootstrap success does not authorize promotion.")
+          PY
           fi
           sudo -n bash -s -- "$1" <<'ROOT'
           set -euo pipefail
