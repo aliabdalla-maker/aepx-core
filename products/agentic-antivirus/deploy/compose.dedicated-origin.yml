@@ -1,0 +1,25 @@
+# Opt-in dedicated-origin overlay. Use with compose.yml + compose.cohost.yml:
+#   docker compose -f compose.yml -f compose.cohost.yml -f compose.dedicated-origin.yml config
+#   docker compose -f compose.yml -f compose.cohost.yml -f compose.dedicated-origin.yml up -d --build
+#
+# PRECONDITIONS before starting this overlay:
+# - aav.softwareequality.com DNS A/AAAA records point to this host;
+# - the host Caddyfile has deploy/caddy-dedicated-origin.caddy installed and validated;
+# - Caddy has issued a valid certificate for aav.softwareequality.com;
+# - a dedicated AAV Google OAuth web client has this exact authorised origin and redirect URI:
+#     https://aav.softwareequality.com
+#     https://aav.softwareequality.com/api/v1/auth/oidc/callback
+# - /etc/aav/aav.env contains only the AAV OAuth client ID (never BAM's client ID).
+#
+# This overlay changes the frontend build-time base paths as well as the backend public URL.
+# Changing only AAV_PUBLIC_BASE_URL is insufficient: Next.js static assets and API calls are
+# compiled with NEXT_PUBLIC_BASE_PATH / NEXT_PUBLIC_API_BASE.
+services:
+  control-plane:
+    environment:
+      AAV_PUBLIC_BASE_URL: https://aav.softwareequality.com
+  web:
+    build:
+      args:
+        NEXT_PUBLIC_BASE_PATH: ""
+        NEXT_PUBLIC_API_BASE: "/api"
