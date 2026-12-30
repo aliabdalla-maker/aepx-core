@@ -14,18 +14,24 @@ The owner set these requirements on 18 Nov 2026:
 
 ## Identifiers in `ads-config.json`
 
-| Item | Value |
-|---|---|
-| Publisher | `pub-2980680946304710` (AdSense client `ca-pub-2980680946304710`) |
-| AdMob app | `ca-app-pub-2980680946304710~3427805116`. Units `/6357220784`, `/7811958596`, `/3898578402`, `/8550325196`, `/2665387781` |
-| AdMob app | `ca-app-pub-2980680946304710~2617421798`. Units `/1032845563`, `/2172884450`, `/3668921616`, `/5953999752`, `/6184281650`, `/6514576804`. Also used by the AEP-X IDE Android companion, which is left unchanged |
+The JSON configuration is the source of truth for configured identifiers, not proof of ownership or store association.
 
-## Before turning ads on
+- The configured Android AAV app is `ca-app-pub-2980680946304710~7542745688`, package `com.equalitysoftware.agenticantivirus`, with eight mapped units.
+- The legacy app ending `2617421798` is documented in the JSON as associated with MariaTV. Do not use it for AAV or the IDE companion without verified ownership and correct app association.
+- No verified iOS mapping is recorded. Do not reuse Android identifiers for iOS.
+- AdSense has a publisher client but no configured slots.
 
-All serving is off (`enabled: false`), and every unit has `format: null`, so nothing is requested. To enable:
+## Release gates before turning ads on
 
-1. In the AdMob console, confirm which app ID is linked to which store package and platform. Set `platform` and `store_package`.
-2. Copy each unit's format (banner, interstitial, native or app open) and assign a placement from `placements.allowed`.
-3. Publish a UMP consent message (UK/EEA). The apps show it before any ad request.
-4. For the web, create AdSense ad units (10-digit slot IDs) and add them to `adsense.slots`. The AdMob unit IDs cannot serve on the web.
-5. Test with Google's test IDs, which debug builds always use. Then set `enabled: true` per network.
+Both networks remain disabled. Do not enable live serving until all applicable gates pass:
+
+1. Verify each app ID, store package, platform and ad unit format in the AdMob console.
+2. Verify consent, privacy disclosures, applicable tracking permissions and store review requirements.
+3. Test using official test IDs; never request live ads in automated tests.
+4. Verify eligible AdSense site approval and actual slot IDs; never reuse AdMob units as web slots.
+5. Verify app-ads.txt and ads.txt on the appropriate public domains.
+6. Test that advertising failure, consent denial and ad display cannot interrupt security operations. Review app-open, incident-list and interstitial placements before approval.
+7. Review the documented lock_all policy for endpoint protection continuity; any commercial policy change requires owner approval.
+8. Obtain independent release audit and explicit owner approval before enabling live serving.
+
+Do not commit credentials or signing keys. Record evidence without secrets.
