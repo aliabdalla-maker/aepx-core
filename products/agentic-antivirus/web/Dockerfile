@@ -9,6 +9,11 @@ ARG NEXT_PUBLIC_BASE_PATH=/apps/agentic-antivirus
 ARG NEXT_PUBLIC_API_BASE=/apps/agentic-antivirus/api
 ARG NEXT_PUBLIC_ADS_ENABLED=false
 ENV NEXT_PUBLIC_BASE_PATH=$NEXT_PUBLIC_BASE_PATH NEXT_PUBLIC_API_BASE=$NEXT_PUBLIC_API_BASE NEXT_PUBLIC_ADS_ENABLED=$NEXT_PUBLIC_ADS_ENABLED
+# Refuse a mixed root/mounted login and API before compiling the console.
+RUN case "$NEXT_PUBLIC_BASE_PATH:$NEXT_PUBLIC_API_BASE" in \
+      :/api|/apps/agentic-antivirus:/apps/agentic-antivirus/api) true ;; \
+      *) echo "Inconsistent AAV web and API paths" >&2; exit 1 ;; \
+    esac
 RUN npx next build
 
 FROM nginxinc/nginx-unprivileged:1.27-alpine

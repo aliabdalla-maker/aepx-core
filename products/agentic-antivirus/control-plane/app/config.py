@@ -32,8 +32,13 @@ def public_base_url_problem(url: str) -> str:
         return "has no host"
     if parsed.username is not None or parsed.password is not None:
         return "must not contain URL user information"
-    if parsed.query or parsed.fragment:
-        return "must not contain a query string or fragment"
+    if any(marker in url for marker in ("?", "#", ";")):
+        return "must not contain a query string, fragment or path parameters"
+    host = hostname.lower().rstrip(".")
+    if host == "api.softwareequality.com" and url != "https://api.softwareequality.com/apps/agentic-antivirus":
+        return "the shared host requires the exact AAV mount"
+    if host == "aav.softwareequality.com" and url != "https://aav.softwareequality.com":
+        return "the dedicated AAV host requires its canonical root"
     if url.endswith("/"):
         return "ends in a slash, which doubles the separator in every link built from it"
     if parsed.path not in ("", "/apps/agentic-antivirus"):

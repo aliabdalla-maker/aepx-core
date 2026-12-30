@@ -19,6 +19,7 @@ from pydantic import BaseModel, EmailStr, Field
 
 from app import audit, crypto, db, mailer
 from app.config import public_base_url_problem, settings
+from app.identity import APPLICATION_IDENTITY
 from app.deps import Principal, current_user, need
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
@@ -357,12 +358,22 @@ _HANDOFF_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 (async function(){{
   var t = {token};
   var appBase = {app_base};
-  try{{ sessionStorage.setItem("aav.token", t); }}catch(e){{}}
   try{{
-    var me = await fetch(appBase + "/api/v1/auth/me", {{headers:{{Authorization:"Bearer "+t}}}}).then(function(r){{return r.json();}});
-    if(me && me.tenants && me.tenants[0]) try{{ sessionStorage.setItem("aav.tenant", me.tenants[0].tenant_id); }}catch(e){{}}
-  }}catch(e){{}}
-  location.replace(appBase + "/");
+    if (location.href !== appBase + "/api/v1/auth/oidc/callback") throw Error("wrong callback");
+    var response = await fetch(appBase + "/api/v1/auth/me", {{
+      headers: {{Authorization: "Bearer " + t}}, redirect: "error", cache: "no-store", credentials: "omit"
+    }});
+    if (!response.ok || response.headers.get("X-Application-Identity") !== {identity}) throw Error("wrong application");
+    var me = await response.json();
+    if (!me || !me.id || !Array.isArray(me.tenants)) throw Error("invalid account");
+    sessionStorage.removeItem("aav.tenant");
+    if (me.tenants.length) sessionStorage.setItem("aav.tenant", me.tenants[0].tenant_id);
+    sessionStorage.setItem("aav.token", t);
+    location.replace(appBase + "/");
+  }}catch(e){{
+    try{{ sessionStorage.removeItem("aav.token"); sessionStorage.removeItem("aav.tenant"); }}catch(ignore){{}}
+    document.body.textContent = "Unable to verify Agentic Antivirus. Please restart sign-in.";
+  }}
 }})();
 </script></body></html>"""
 
@@ -390,6 +401,7 @@ def oidc_redirect_callback(credential: str = Form(...), g_csrf_token: str = Form
     page = _HANDOFF_HTML.format(
         token=json.dumps(sess["access_token"]).replace("<", "\\u003c"),
         app_base=app_base,
+        identity=json.dumps(APPLICATION_IDENTITY),
     )
     response = HTMLResponse(page, headers={"Content-Security-Policy": _HANDOFF_CSP,
                                            "Cache-Control": "no-store", "X-Frame-Options": "DENY"})
