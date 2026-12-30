@@ -100,32 +100,90 @@ jobs:
             flock -n 9 || fail 'Another AAV preparation is running.'
           fi
 
-          for dir in "$cfg" "$evidence"; do
-            [[ ! -L "$dir" ]] || fail "Unexpected symlink: $dir"
-            if [[ -e "$dir" ]]; then
-              [[ -d "$dir" && "$(stat -c '%u:%g:%a' "$dir")" == 0:0:700 ]] ||
-                fail "Expected root:root and mode 0700: $dir"
-            else
-              missing "$dir"
-            fi
-          done
+          # Only check mode supports the existing ai4business group-managed layout.
+          # Keep prepare and the original root-only validation separate.
+          if [[ "$mode" == check && ! -L "$cfg" && -d "$cfg" &&
+                "$(stat -c '%u:%g:%a' "$cfg")" == 0:1002:750 ]]; then
+            python3 -I - "$cfg" "$evidence" <<'PY'
+          import grp
+          import os
+          import pwd
+          import stat
+          import sys
 
-          check_file() {
-            local path=$1 metadata=$2
-            [[ ! -L "$path" ]] || fail "Unexpected symlink: $path"
-            if [[ -e "$path" ]]; then
-              [[ -f "$path" && "$(stat -c '%u:%a:%h' "$path")" == "$metadata:1" ]] ||
-                fail "Unexpected file type, owner, mode or link count: $path"
-              [[ -s "$path" || "$path" == "$cfg/aav.env" ]] ||
-                fail "Existing file is empty: $path"
-            else
-              missing "$path"
-            fi
-          }
-          check_file "$cfg/aav.env" 0:600
-          check_file "$cfg/backup.pass" 0:600
-          check_file "$cfg/staging_signing_key.pem" 10001:400
-          check_file "$cfg/aav-staging.env" 0:600
+          cfg, evidence = sys.argv[1:]
+          def require(ok, label):
+              if not ok:
+                  sys.exit("ERROR: AAV access policy failed for " + label)
+
+          account = pwd.getpwnam("ubuntu")
+          group = grp.getgrnam("aav")
+          require(os.environ.get("SUDO_UID") == "1001" and
+                  (account.pw_uid, account.pw_gid, group.gr_gid) == (1001, 1001, 1002),
+                  "SSH identity")
+          require(set(group.gr_mem) == {"ubuntu"} and
+                  not any(u.pw_gid == group.gr_gid for u in pwd.getpwall()),
+                  "aav group membership")
+
+          def verify(path, allowed, directory=False):
+              info = os.lstat(path)
+              require((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) in allowed, path)
+              if directory:
+                  require(stat.S_ISDIR(info.st_mode), path)
+              else:
+                  require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0, path)
+              attrs = os.listxattr(path, follow_symlinks=False)
+              require(not {"system.posix_acl_access", "system.posix_acl_default"}.intersection(attrs),
+                      path + " extended ACL")
+
+          verify(cfg, {(0, 1002, 0o750)}, True)
+          verify(evidence, {(1001, 1001, 0o700)}, True)
+          for name in ("aav.env", "aav-staging.env", "backup.pass"):
+              verify(os.path.join(cfg, name), {(0, 1002, 0o640)})
+          for name in ("signing_key.pem", "staging_signing_key.pem"):
+              path = os.path.join(cfg, name)
+              verify(path, {(10001, 1002, 0o640), (10001, 1002, 0o400), (10001, 0, 0o400)})
+              if os.lstat(path).st_mode & stat.S_IRGRP:
+                  print("WARNING: group-readable signing key, review owner-only access for " + name)
+
+          # Drop privileges in this child only to check actual deployment account access.
+          os.initgroups(account.pw_name, account.pw_gid)
+          os.setgid(account.pw_gid)
+          os.setuid(account.pw_uid)
+          for name in ("aav.env", "aav-staging.env", "backup.pass"):
+              path = os.path.join(cfg, name)
+              require(os.access(path, os.R_OK) and not os.access(path, os.W_OK), name)
+          require(os.access(evidence, os.W_OK | os.X_OK), evidence)
+          print("AAV_GROUP_ACCESS_OK")
+          PY
+          else
+            for dir in "$cfg" "$evidence"; do
+              [[ ! -L "$dir" ]] || fail "Unexpected symlink: $dir"
+              if [[ -e "$dir" ]]; then
+                [[ -d "$dir" && "$(stat -c '%u:%g:%a' "$dir")" == 0:0:700 ]] ||
+                  fail "Expected root:root and mode 0700: $dir"
+              else
+                missing "$dir"
+              fi
+            done
+
+            check_file() {
+              local path=$1 metadata=$2
+              [[ ! -L "$path" ]] || fail "Unexpected symlink: $path"
+              if [[ -e "$path" ]]; then
+                [[ -f "$path" && "$(stat -c '%u:%a:%h' "$path")" == "$metadata:1" ]] ||
+                  fail "Unexpected file type, owner, mode or link count: $path"
+                [[ -s "$path" || "$path" == "$cfg/aav.env" ]] ||
+                  fail "Existing file is empty: $path"
+              else
+                missing "$path"
+              fi
+            }
+            check_file "$cfg/aav.env" 0:600
+            check_file "$cfg/backup.pass" 0:600
+            check_file "$cfg/staging_signing_key.pem" 10001:400
+            check_file "$cfg/aav-staging.env" 0:600
+          fi
 
           setting() {
             local key=$1 value=$2 current=
