@@ -644,3 +644,31 @@ def test_mobile_advice_never_dispatches_even_with_admin_permissions(incident, us
     finally:
         llm.configure()
         llm.set_transport("anthropic", None)
+
+
+def test_mobile_inspect_scans_without_invoking_model(incident, monkeypatch):
+    from conftest import eicar
+    from app import detections
+    from app.routers import ai
+    import hashlib
+
+    admin = incident[0]
+    monkeypatch.setattr(llm, "complete", lambda *a, **kw: pytest.fail("no model for mobile scans"))
+
+    def scan(data):
+        return admin.client.post("/v1/assistant/inspect-file", content=data,
+                                 headers={**admin.h, "Content-Type": "application/octet-stream"})
+
+    for data, verdict in ((b"example", "no_match"), (eicar(), "malicious")):
+        response = scan(data)
+        assert response.status_code == 200
+        assert response.json()["sha256"] == hashlib.sha256(data).hexdigest()
+        assert response.json()["verdict"] == verdict
+    assert scan(b"").status_code == 422
+    monkeypatch.setattr(ai, "MAX_ATTACHMENT_BYTES", 2)
+    assert scan(b"abc").status_code == 413
+    monkeypatch.setattr(detections, "current_engine", lambda: None)
+    assert scan(b"a").status_code == 503
+    report, excerpts, images = ai.inspect_attachments([("a.txt", b"private text"), ("b.png", PNG)])
+    assert report[0]["verdict"] == "not_scanned"
+    assert not excerpts and not images

@@ -39,8 +39,14 @@ class ConsoleBridge(private val web: WebView, private val consoleUrl: String) {
         return runCatching { JSONObject(state) }.getOrNull()
     }
 
-    suspend fun call(method: String, path: String, body: String? = null): JSONObject? {
-        if ((method to path) !in setOf("GET" to "/v1/licence", "POST" to "/v1/assistant/advice",
+    suspend fun call(method: String, path: String, body: String? = null): JSONObject? =
+        exchange(method, path, body?.toByteArray(), "application/json")
+
+    suspend fun scan(bytes: ByteArray): JSONObject? =
+        exchange("POST", "/v1/assistant/inspect-file", bytes, "application/octet-stream")
+
+    private suspend fun exchange(method: String, path: String, body: ByteArray?, type: String): JSONObject? {
+        if ((method to path) !in setOf("POST" to "/v1/assistant/inspect-file", "GET" to "/v1/licence", "POST" to "/v1/assistant/advice",
                 "POST" to "/v1/billing/google-play/verify")) return null
         if (!AavScope.accepts(consoleUrl, web.url.orEmpty())) return null
         val state = session() ?: return null
@@ -62,8 +68,9 @@ class ConsoleBridge(private val web: WebView, private val consoleUrl: String) {
                         conn.setRequestProperty("X-Tenant-Id", tenant)
                         if (body != null) {
                             conn.doOutput = true
-                            conn.setRequestProperty("Content-Type", "application/json")
-                            conn.outputStream.use { it.write(body.toByteArray()) }
+                            conn.setRequestProperty("Content-Type", type)
+                            conn.setFixedLengthStreamingMode(body.size)
+                            conn.outputStream.use { it.write(body) }
                         }
                     }
                     if (conn.responseCode !in 200..299 ||

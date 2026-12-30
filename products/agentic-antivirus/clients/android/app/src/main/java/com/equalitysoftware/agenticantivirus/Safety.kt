@@ -22,6 +22,15 @@ internal object AavScope {
 
 internal data class FileFinding(val bytes: Long, val digest: String, val result: String)
 internal object LocalInspection {
+    const val REMOTE_LIMIT = 10 * 1024 * 1024
+    fun readVerified(stream: InputStream, expected: FileFinding): ByteArray {
+        require(expected.bytes in 1L..REMOTE_LIMIT.toLong())
+        val data = ByteArray(expected.bytes.toInt())
+        java.io.DataInputStream(stream).readFully(data)
+        require(stream.read() == -1 && inspect(data.inputStream()).digest == expected.digest)
+        return data
+    }
+
     const val LIMIT = 32L * 1024 * 1024
     fun inspect(stream: InputStream, limit: Long = LIMIT): FileFinding {
         val md = MessageDigest.getInstance("SHA-256")

@@ -26,6 +26,9 @@ class SafetyTest {
         assertTrue(LocalInspection.inspect("".byteInputStream()).result.contains("Empty"))
         val sample = LocalInspection.inspect("abc".byteInputStream(), 3)
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", sample.digest)
+        assertArrayEquals("abc".toByteArray(), LocalInspection.readVerified("abc".byteInputStream(), sample))
+        assertThrows(IllegalArgumentException::class.java) { LocalInspection.readVerified("abd".byteInputStream(), sample) }
+        assertThrows(IllegalArgumentException::class.java) { LocalInspection.readVerified("abcd".byteInputStream(), sample) }
         assertTrue(sample.result.contains("does not establish"))
         assertThrows(IllegalArgumentException::class.java) { LocalInspection.inspect("abcd".byteInputStream(), 3) }
     }

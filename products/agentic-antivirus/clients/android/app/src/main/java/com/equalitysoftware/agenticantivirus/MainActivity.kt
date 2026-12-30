@@ -137,14 +137,56 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
             dialog.dismiss()
-            AlertDialog.Builder(this@MainActivity).setTitle("Local file check")
+            val result = AlertDialog.Builder(this@MainActivity).setTitle("Local file check")
                 .setMessage(report.result + "\n\n" + report.bytes + " bytes\nSHA-256\n" + report.digest +
                     "\n\nHeader and fingerprint only. No file was uploaded.")
                 .setPositiveButton("Ask about result") { _, _ ->
                     advice("Local check: " + report.result + " What should I check next?")
-                }.setNegativeButton("Close", null).show()
+                }.setNegativeButton("Close", null)
+            if (report.bytes in 1L..LocalInspection.REMOTE_LIMIT.toLong()) {
+                result.setNeutralButton("Scan with AAV") { _, _ ->
+                    AlertDialog.Builder(this@MainActivity).setTitle("Send this file to AAV?")
+                        .setMessage("Upload the selected file to your signed-in AAV server for detection. " +
+                            "This scan sends no content to a language model. AAV records the size, engine and result for audit. " +
+                            "Only send files you are authorised to share.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Upload and scan") { _, _ -> scan(uri, report) }.show()
+                }
+            }
+            result.show()
         }
         dialog.setOnDismissListener { job.cancel() }
+    }
+
+    private fun scan(uri: Uri, report: FileFinding) {
+        val progress = AlertDialog.Builder(this).setTitle("AAV file scan")
+            .setMessage("Verifying file and requesting detection…").setNegativeButton("Close", null).show()
+        lifecycleScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.use { LocalInspection.readVerified(it, report) }
+                }.getOrNull()
+            }
+            val data = if (bytes == null) null else try { bridge.scan(bytes) } finally { bytes.fill(0) }
+            val verdict = data?.takeIf { it.optString("sha256") == report.digest }?.optString("verdict")
+            val summary = when (verdict) {
+                "malicious" -> "Detection reported. Do not open the file. Contact your security team."
+                "no_match" -> "No rule matched. This does not guarantee the file is safe."
+                else -> "Scan incomplete. Check the file, AAV sign-in and scan service. No verdict is available."
+            }
+            if (!progress.isShowing) return@launch
+            progress.dismiss()
+            val result = AlertDialog.Builder(this@MainActivity).setTitle("AAV file scan")
+                .setNegativeButton("Close", null)
+            if (data != null && (verdict == "malicious" || verdict == "no_match")) {
+                result.setMessage(summary + "\n\nEngine: " + data.optString("engine") +
+                    if (verdict == "malicious") "\nRule: " + data.optString("rule") else "")
+                result.setPositiveButton("Ask about result") { _, _ ->
+                    advice("File scan: $summary What are appropriate next steps?")
+                }
+            } else result.setMessage(summary)
+            result.show()
+        }
     }
 
     private fun advice(initial: String) {
