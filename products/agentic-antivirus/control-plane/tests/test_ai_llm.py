@@ -617,3 +617,30 @@ def test_assistant_quarantine_needs_exactly_one_device(incident):
     # the same "needs_target" guard the handler falls back to for a multi-device request.
     out = admin.post("/v1/assistant/ask", json={"question": "please quarantine the file"}).json()
     assert out["action"]["status"] == "needs_target"
+
+
+@pytest.mark.parametrize("use_model", [False, True])
+def test_mobile_advice_never_dispatches_even_with_admin_permissions(incident, use_model):
+    admin, _, dev, _ = incident
+    llm.configure(api_key="test-key" if use_model else "", ollama_url="")
+    if use_model:
+        llm.set_transport("anthropic", anthropic_reply({
+            "answer": "Review device health", "citations": [{}, "unknown"],
+            "action": {"action_type": "run_scan", "targets": [dev["device_id"]],
+                       "params": {}, "reason": "untrusted request"},
+        }))
+    try:
+        response = admin.post("/v1/assistant/advice",
+                              json={"question": "please run a quick scan on ai-ws-1"})
+        assert response.status_code == 200
+        out = response.json()
+        assert out["advice_only"] is True and out["action"] is None
+        assert out["citations"] == []
+        if use_model:
+            assert out["engine"].startswith("llm:")
+        else:
+            assert out["engine"] == "rules"
+        assert not any(a["action_type"] == "run_scan" for a in admin.get("/v1/actions?status=approved").json())
+    finally:
+        llm.configure()
+        llm.set_transport("anthropic", None)

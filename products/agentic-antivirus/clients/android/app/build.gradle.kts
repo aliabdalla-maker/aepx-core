@@ -26,11 +26,11 @@ android {
         applicationId = "com.equalitysoftware.agenticantivirus"
         minSdk = 24
         targetSdk = 35
-        // Play already holds codes 1 and 2. Reject reused codes even for manual builds.
-        val playCode = providers.gradleProperty("aav.versionCode").orNull?.toInt() ?: 3
-        require(playCode in 3..2100000000) { "Choose an unused AAV version code above 2" }
+        // Codes 1 and 2 are on Play and code 3 is reserved for 0.1.2. Reject reused codes even for manual builds.
+        val playCode = providers.gradleProperty("aav.versionCode").orNull?.toInt() ?: 4
+        require(playCode in 4..2100000000) { "Choose an unused AAV version code above 3" }
         versionCode = playCode
-        versionName = providers.gradleProperty("aav.versionName").orNull ?: "0.1.2"
+        versionName = providers.gradleProperty("aav.versionName").orNull ?: "0.1.3"
         buildConfigField("String", "CONSOLE_URL", quoted(providers.gradleProperty("aav.consoleUrl").get()))
         buildConfigField("String", "PLAY_SUBSCRIPTION_ID", quoted(providers.gradleProperty("aav.playSubscriptionId").get()))
     }
